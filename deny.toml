@@ -32,9 +32,6 @@ wildcards = "deny"
 skip = [
     # SHA-2 and OpenRaft's random generator use different CPU feature APIs.
     { name = "cpufeatures", version = "=0.2.17" },
-    # chrono-tz's build-time PHF generator still uses rand 0.8.
-    { name = "rand", version = "=0.8.6" },
-    { name = "rand_core", version = "=0.6.4" },
     # OpenRaft macros use syn 3; the remaining derive macros still use syn 2.
     { name = "syn", version = "=2.0.117" },
 ]

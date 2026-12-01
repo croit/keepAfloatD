@@ -64,7 +64,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 # Pinned exactly: #58 qualifies the stable API and explicit joint-membership barrier.
 # The I/O-progress redesign in 0.10 fixes the diskless restart-past-snapshot crash.
-openraft = { version = "=0.10.0", features = ["serde", "type-alias"] }
+# Issue #63: 0.10.1 removes the unmaintained chrono dependency chain.
+openraft = { version = "=0.10.1", features = ["serde", "type-alias"] }
 futures = "0.3"
 # Collision-resistant, versioned identity for cluster-wide configuration invariants.
 sha2 = "0.10"

@@ -15,7 +15,7 @@ harness (contributors), [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
 
 ## Build
 
-Consensus uses exactly OpenRaft **0.10.0**. The store remains in memory;
+Consensus uses exactly OpenRaft **0.10.1**. The store remains in memory;
 restarts still require a fresh boot identity and majority admission.
 The stable-library upgrade does not change application YAML, CLI or systemd
 contracts. Follow the [OpenRaft upgrade procedure](docs/operations.md#openraft-0100-upgrade);
@@ -436,8 +436,21 @@ GitHub Actions runs formatting, unit, documentation, license, coverage, package,
 checks. The release workflow builds static amd64 and arm64 binaries, DEB and RPM packages, a
 vendored source archive and multi-architecture container images.
 
-Published releases are available from [GitHub Releases](https://github.com/croit/keepAfloatD/releases),
-with runtime images at `ghcr.io/croit/keepafloatd`.
+## Security support and updates
+
+[croit GmbH](https://www.croit.io/legal), Freseniusstrasse 31h, 81247 Munich, Germany,
+first supplied standalone keepafloatd in the EU on 28 September 2026 under AGPL-3.0-only.
+Security support for the standalone product runs through **28 September 2031**.
+
+Security fixes ship in new releases. Download the Linux binary for your architecture
+(amd64 or arm64) from [GitHub Releases](https://github.com/croit/keepAfloatD/releases).
+Compare the output of `sha256sum <downloaded-file>` with the SHA-256 for that file in the
+same release. Runtime images are available at `ghcr.io/croit/keepafloatd`.
+If your release is unavailable, contact [croit support](mailto:support@croit.io).
+
+Report suspected vulnerabilities privately through
+[GitHub vulnerability reporting](https://github.com/croit/keepAfloatD/security/advisories/new).
+See the [security policy](.github/SECURITY.md) for what to include.
 
 ## Container image
 
@@ -797,7 +810,7 @@ ownership logic, health execution, release fencing, and VIP lifecycle behavior.
 
 `keepafloatd` uses:
 
-- `GNU AGPL v3` for open-source/community usage
+- `AGPL-3.0-only` for open-source/community usage
 - a commercial license available from `croit.io`
 
 Contributor policy:

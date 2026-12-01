@@ -23,7 +23,9 @@ published release pages confirm which artifacts are available.
 
 ### Consensus dependency
 
-- OpenRaft is pinned to stable `0.10.0` (#58), replacing `0.10.0-alpha.37`.
+- OpenRaft 0.10.1 and display-more 0.2.7 remove the unmaintained
+  chrono, chrono-tz and chrono-tz-build dependencies from both standalone builds (#63).
+- OpenRaft was pinned to stable `0.10.0` (#58), replacing `0.10.0-alpha.37`.
   The upgrade includes upstream replication/commit, snapshot and membership
   safety fixes while keeping the store volatile.
 - Replacement admission explicitly retains committed joint consensus, including

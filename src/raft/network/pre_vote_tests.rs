@@ -342,6 +342,8 @@ impl Cluster {
             );
             let mut raft_config = crate::raft::build_openraft_config(&cfg).unwrap();
             raft_config.enable_tick = false;
+            // OpenRaft 0.10.1 schedules elections independently; this fixture triggers them explicitly.
+            raft_config.enable_elect = false;
             let raft = KafRaft::new(
                 crate::raft::types::test_replica(cfg.node_id),
                 Arc::new(raft_config),

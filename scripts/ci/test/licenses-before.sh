@@ -11,6 +11,5 @@ if ! command -v git >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
   rm -rf /var/lib/apt/lists/*
 fi
 
-if ! command -v cargo-deny >/dev/null 2>&1; then
-  cargo install --locked cargo-deny
-fi
+# Match the scanner built successfully by the v2611.0 Rust 1.91.1 pipeline (#63).
+cargo install --locked --version '=0.20.2' cargo-deny

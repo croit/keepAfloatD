@@ -44,6 +44,7 @@ impl TryFrom<RPCTypes> for Operation {
             RPCTypes::InstallSnapshot => Self::InstallSnapshot,
             RPCTypes::Vote => Self::Vote,
             RPCTypes::TransferLeader => return Err("leader transfer has no wire operation"),
+            _ => return Err("unsupported Raft RPC type"),
         })
     }
 }
@@ -338,7 +339,10 @@ mod tests {
             Operation::try_from(RPCTypes::InstallSnapshot).unwrap(),
             Operation::InstallSnapshot
         );
-        assert!(Operation::try_from(RPCTypes::TransferLeader).is_err());
+        assert_eq!(
+            Operation::try_from(RPCTypes::TransferLeader),
+            Err("leader transfer has no wire operation")
+        );
     }
 
     #[test]

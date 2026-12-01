@@ -7,7 +7,7 @@ It does not attempt to enumerate Debian or other OS packages pulled in by contai
 installation paths; its scope is the Rust/Cargo dependency graph for this repository.
 
 - Scope: `cargo metadata --format-version 1 --locked`
-- Non-root crates observed: `153`
+- Non-root crates observed: `120`
 - Distinct third-party license expressions observed: `11`
 
 Every third-party crate in the current lockfile is usable under a permissive license. The only
@@ -58,7 +58,7 @@ GitHub attaches the file, and GitLab links to the exact release commit.
 - `anyerror` `0.1.13`
 - `backoff-series` `0.1.1`
 - `base2histogram` `0.2.3`
-- `display-more` `0.2.6`
+- `display-more` `0.2.7`
 
 ### `Apache-2.0 OR BSL-1.0`
 
@@ -66,7 +66,6 @@ GitHub attaches the file, and GitLab links to the exact release commit.
 
 ### `Apache-2.0 OR MIT`
 
-- `autocfg` `1.5.0`
 - `equivalent` `1.0.2`
 - `indexmap` `2.14.0`
 - `pin-project-lite` `0.2.17`
@@ -92,12 +91,7 @@ GitHub attaches the file, and GitLab links to the exact release commit.
 - `mio` `1.2.0`
 - `nu-ansi-term` `0.50.3`
 - `parse-size` `1.1.0`
-- `parse-zoneinfo` `0.3.1`
 - `peel-off` `0.1.1`
-- `phf` `0.11.3`
-- `phf_codegen` `0.11.3`
-- `phf_generator` `0.11.3`
-- `phf_shared` `0.11.3`
 - `redox_syscall` `0.5.18`
 - `sharded-slab` `0.1.7`
 - `slab` `0.4.12`
@@ -122,26 +116,19 @@ GitHub attaches the file, and GitLab links to the exact release commit.
 - `anyhow` `1.0.104`
 - `bitflags` `2.11.1`
 - `block-buffer` `0.10.4`
-- `bumpalo` `3.20.2`
-- `cc` `1.2.61`
 - `cfg-if` `1.0.4`
 - `chacha20` `0.10.2`
-- `chrono` `0.4.44`
-- `chrono-tz` `0.8.6`
-- `chrono-tz-build` `0.2.1`
 - `clap` `4.6.1`
 - `clap_builder` `4.6.0`
 - `clap_derive` `4.6.1`
 - `clap_lex` `1.1.0`
 - `colorchoice` `1.0.5`
-- `core-foundation-sys` `0.8.7`
 - `cpufeatures` `0.2.17`
 - `cpufeatures` `0.3.0`
 - `crypto-common` `0.1.7`
 - `digest` `0.10.7`
 - `either` `1.16.0`
 - `errno` `0.3.14`
-- `find-msvc-tools` `0.1.9`
 - `futures` `0.3.32`
 - `futures-channel` `0.3.32`
 - `futures-core` `0.3.32`
@@ -155,37 +142,29 @@ GitHub attaches the file, and GitLab links to the exact release commit.
 - `hashbrown` `0.17.0`
 - `heck` `0.5.0`
 - `hmac` `0.12.1`
-- `iana-time-zone` `0.1.65`
-- `iana-time-zone-haiku` `0.1.2`
 - `is_terminal_polyfill` `1.70.2`
 - `itertools` `0.15.0`
 - `itoa` `1.0.18`
-- `js-sys` `0.3.97`
 - `lazy_static` `1.5.0`
 - `libc` `0.2.186`
 - `lock_api` `0.4.14`
 - `log` `0.4.29`
-- `num-traits` `0.2.19`
 - `once_cell` `1.21.4`
 - `once_cell_polyfill` `1.70.2`
-- `openraft` `0.10.0`
-- `openraft-macros` `0.10.0`
-- `openraft-rt` `0.10.0`
-- `openraft-rt-tokio` `0.10.0`
+- `openraft` `0.10.1`
+- `openraft-macros` `0.10.1`
+- `openraft-rt` `0.10.1`
+- `openraft-rt-tokio` `0.10.1`
 - `parking_lot` `0.12.5`
 - `parking_lot_core` `0.9.12`
 - `proc-macro2` `1.0.106`
 - `quorum-set` `0.6.0`
 - `quote` `1.0.45`
 - `rand` `0.10.1`
-- `rand` `0.8.6`
 - `rand_core` `0.10.1`
-- `rand_core` `0.6.4`
-- `regex` `1.12.3`
 - `regex-automata` `0.4.14`
 - `regex-syntax` `0.8.10`
 - `rustc_version` `0.4.1`
-- `rustversion` `1.0.22`
 - `scopeguard` `1.2.0`
 - `semver` `1.0.28`
 - `serde` `1.0.228`
@@ -193,7 +172,6 @@ GitHub attaches the file, and GitLab links to the exact release commit.
 - `serde_derive` `1.0.228`
 - `serde_json` `1.0.149`
 - `sha2` `0.10.9`
-- `shlex` `1.3.0`
 - `signal-hook-registry` `1.4.8`
 - `smallvec` `1.15.1`
 - `socket2` `0.6.3`
@@ -206,16 +184,7 @@ GitHub attaches the file, and GitLab links to the exact release commit.
 - `unicode-segmentation` `1.13.3`
 - `unicode-xid` `0.2.6`
 - `validit` `0.2.6`
-- `wasm-bindgen` `0.2.120`
-- `wasm-bindgen-macro` `0.2.120`
-- `wasm-bindgen-macro-support` `0.2.120`
-- `wasm-bindgen-shared` `0.2.120`
-- `windows-core` `0.62.2`
-- `windows-implement` `0.60.2`
-- `windows-interface` `0.59.3`
 - `windows-link` `0.2.1`
-- `windows-result` `0.4.1`
-- `windows-strings` `0.5.1`
 - `windows-sys` `0.61.2`
 - `yaml_serde` `0.10.7`
 
@@ -225,9 +194,7 @@ GitHub attaches the file, and GitLab links to the exact release commit.
 
 ### `MIT/Apache-2.0`
 
-- `android_system_properties` `0.1.5`
 - `maplit` `1.0.2`
-- `siphasher` `1.0.3`
 - `version_check` `0.9.5`
 
 ### `Unlicense OR MIT`
