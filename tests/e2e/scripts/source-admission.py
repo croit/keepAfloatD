@@ -3,18 +3,7 @@
 import auth_wire
 import contextlib
 import socket
-import struct
 import sys
-
-
-def read_exact(stream, count):
-    data = bytearray()
-    while len(data) < count:
-        chunk = stream.recv(count - len(data))
-        if not chunk:
-            raise EOFError("status connection closed")
-        data.extend(chunk)
-    return bytes(data)
 
 
 def status(stream, peer_id, fingerprint=None):
@@ -23,11 +12,8 @@ def status(stream, peer_id, fingerprint=None):
         "config_fingerprint": fingerprint,
         "supports_cancellation_safe_rpc_v1": True,
     })
-    stream.sendall(struct.pack("!I", len(body)) + body)
-    size = struct.unpack("!I", read_exact(stream, 4))[0]
-    if size > 65536:
-        raise AssertionError("oversized status response")
-    response = auth_wire.decode_rpc(read_exact(stream, size), "status")
+    stream.send_frame(body)
+    response = auth_wire.decode_rpc(stream.read_frame(65536), "status")
     if not response.get("initialized"):
         raise AssertionError("target lost its initialized cluster")
     return response
@@ -57,16 +43,16 @@ def main():
             return stream
 
         probe = connect()
-        auth_wire.client(probe, peer_id, target_id, secret)
+        probe = auth_wire.client(probe, peer_id, target_id, secret)
         fingerprint = status(probe, peer_id)["config_fingerprint"]
         if fingerprint is None:
             raise AssertionError("target did not advertise its configuration identity")
-        probe.shutdown(socket.SHUT_WR)
-        assert_closed(probe)
+        probe.stream.shutdown(socket.SHUT_WR)
+        assert_closed(probe.stream)
 
         def authenticate():
             stream = connect()
-            auth_wire.client(stream, peer_id, target_id, secret)
+            stream = auth_wire.client(stream, peer_id, target_id, secret)
             status(stream, peer_id, fingerprint)
             return stream
 
@@ -91,8 +77,8 @@ def main():
         auth_wire.client(replacement, peer_id, target_id, secret)
         assert_closed(replacement)
         retired = authenticated.pop()
-        retired.shutdown(socket.SHUT_WR)
-        assert_closed(retired)
+        retired.stream.shutdown(socket.SHUT_WR)
+        assert_closed(retired.stream)
         authenticated.append(authenticate())
         for stream in authenticated:
             status(stream, peer_id, fingerprint)

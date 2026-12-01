@@ -7,7 +7,7 @@ use crate::raft::types::test_replica;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -25,7 +25,10 @@ enum Reply {
     InvalidStatusTag,
 }
 
-async fn read_payload<T: DeserializeOwned>(stream: &mut TcpStream, tag: &str) -> T {
+async fn read_payload<T: DeserializeOwned>(
+    stream: &mut crate::auth::Connection<TcpStream>,
+    tag: &str,
+) -> T {
     let (bytes, ()) = crate::frame::read(stream, 64 * 1024, |_| Ok(()))
         .await
         .unwrap();
@@ -34,11 +37,13 @@ async fn read_payload<T: DeserializeOwned>(stream: &mut TcpStream, tag: &str) ->
     envelope.remove(tag).expect("expected protocol operation")
 }
 
-async fn write_payload<T: Serialize>(stream: &mut TcpStream, tag: &str, payload: T) {
+async fn write_payload<T: Serialize>(
+    stream: &mut crate::auth::Connection<TcpStream>,
+    tag: &str,
+    payload: T,
+) {
     let bytes = serde_json::to_vec(&BTreeMap::from([(tag, payload)])).unwrap();
-    let mut frame = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
-    frame.extend(bytes);
-    stream.write_all(&frame).await.unwrap();
+    stream.write(&bytes).await.unwrap();
 }
 
 async fn discover_once(reply: Reply) {
@@ -120,6 +125,13 @@ async fn discover_once(reply: Reply) {
                 continue;
             }
             let authenticated = authenticated.unwrap();
+            let mut stream = crate::auth::test_finish_connection(
+                stream,
+                &authenticated,
+                cfg.cluster_secret.as_deref(),
+                Listener::Raft,
+                false,
+            );
             assert_eq!(authenticated.peer.id, local.physical_id);
             match operations.len() {
                 0 => {
@@ -317,15 +329,19 @@ impl OrderedCandidate {
                 gate.await.unwrap();
             }
             loop {
-                let (mut stream, _) = self.listener.accept().await.unwrap();
-                let authenticated = crate::auth::server_bound(
-                    &mut stream,
+                let (stream, _) = self.listener.accept().await.unwrap();
+                let mut stream = crate::auth::accept(
+                    stream,
                     Peer::for_replica(self.replica, None, true),
                     cfg.cluster_secret.as_deref(),
                     Listener::Raft,
                 )
                 .await
                 .unwrap();
+                let authenticated = crate::auth::AuthenticatedPeer {
+                    peer: stream.peer,
+                    binding: stream.binding,
+                };
                 if operations.is_empty() {
                     let request: ClusterStatusRequest = read_payload(&mut stream, "status").await;
                     assert_eq!(request.config_fingerprint, Some(genesis.config));
@@ -377,7 +393,7 @@ impl OrderedCandidate {
                     write_payload(&mut stream, "admission_control", response).await;
                     operations.push("discovery");
                 }
-                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(stream.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
                 if (self.foreign || operations.len() == 2)
                     && let Some(completed) = self.completed.take()
                 {

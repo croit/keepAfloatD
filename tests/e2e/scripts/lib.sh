@@ -43,7 +43,7 @@ assert_no_duplicate_holders() {
     running="$(docker inspect -f '{{.State.Running}}' "${cid}")" || return 1
     [[ "${running}" != false ]] || continue
     [[ "${running}" == true ]] || return 1
-    if ! addresses="$(node_sh "${service}" 'ip -o -4 addr show dev eth0')"; then
+    if ! addresses="$(node_vip_addresses "${service}")"; then
       # The daemon may have completed its supervised stop between these reads.
       [[ "$(docker inspect -f '{{.State.Running}}' "${cid}")" == false ]] || return 1
       continue
@@ -53,7 +53,7 @@ assert_no_duplicate_holders() {
       if [[ -n "${owners[${vip}]+x}" ]]; then
         previous="${owners[${vip}]}"
         # Sequential reads can straddle a valid handoff; recheck the old owner.
-        if ! previous_addresses="$(node_sh "${previous}" 'ip -o -4 addr show dev eth0')"; then
+        if ! previous_addresses="$(node_vip_addresses "${previous}")"; then
           cid="$(service_container_id "${previous}")" || return 1
           [[ -n "${cid}" ]] || return 1
           [[ "$(docker inspect -f '{{.State.Running}}' "${cid}")" == false ]] || return 1
@@ -133,8 +133,8 @@ admission_exit_budget_seconds() {
     grep 'runtime admission timing' | grep -oE 'quarantine_ms=[^[:space:]]+' | tail -n 1)" || return 1
   quarantine="${quarantine#quarantine_ms=}"
   [[ "${quarantine}" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
-  # Permission lifetime U is independent of the health-freshness deadline.
-  printf '%s\n' "$(((quarantine + 3999) / 4000 + base))"
+  # #58: B = ceil(5/4 * ceil(5/4 * U)); cover truncated millisecond logging before inversion.
+  printf '%s\n' "$((((quarantine + 1) * 16 + 24999) / 25000 + base))"
 }
 
 admission_pause_seconds() {
@@ -230,7 +230,11 @@ fail() {
 }
 
 compose() {
-  docker compose -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT_NAME}" "$@"
+  local -a files=(-f "${COMPOSE_FILE}")
+  if [[ "${KEEPAFLOATD_E2E_LOCAL_INTERFACES:-0}" == 1 ]]; then
+    files+=(-f "${ROOT_DIR}/tests/e2e/local-interfaces.compose.yml")
+  fi
+  docker compose "${files[@]}" -p "${COMPOSE_PROJECT_NAME}" "$@"
 }
 
 service_container_id() {
@@ -355,12 +359,28 @@ clear_health_toggles() {
   runner_sh 'rm -f /shared/*.unhealthy'
 }
 
+node_vip_addresses() {
+  local service="${1:?service required}" interface=eth0
+  if [[ "${KEEPAFLOATD_E2E_LOCAL_INTERFACES:-0}" == 1 ]]; then
+    case "${service}" in
+      node-a) interface=eno1 ;;
+      node-b) interface=ens3 ;;
+      node-c) interface=bond0 ;;
+      *) fail "unknown local-interface service: ${service}"; return 1 ;;
+    esac
+  fi
+  node_sh "${service}" "ip -o -4 addr show dev ${interface}"
+}
+
 node_has_vip_bound() {
   local service="${1:?service required}"
   local vip="${2:?vip required}"
 
+  local addresses
   service_is_running "${service}" || return 1
-  node_sh "${service}" "ip -o -4 addr show dev eth0 | grep -F -q ' ${vip}/32 '"
+  # #58: drain docker exec before matching; grep -q can cause a false SIGPIPE failure.
+  addresses="$(node_vip_addresses "${service}")" || return 1
+  grep -F -q " ${vip}/32 " <<<"${addresses}"
 }
 
 holder_for_vip() {

@@ -432,7 +432,7 @@ fn value_mutation_and_roundtrip_preserve_normalized_config_and_fingerprint() {
     let baseline = parse_normalize(MINIMAL_YAML).unwrap();
     assert_eq!(
         baseline.cluster_config_fingerprint().unwrap().to_string(),
-        "v1:a7f8f3eb1cd5a74a5daada63a71eb4c75eb6c26fb7e44413ea88b9086a67aeb4"
+        "v5:4e85c960a23d7eb6a13365e6617038a55bb99a2b56d475a5b53fae7dc8616f07"
     );
     let mut value: Value = serde_yaml::from_str(MINIMAL_YAML).unwrap();
     value["notify"] = Value::from("/bin/notify");
@@ -469,4 +469,29 @@ fn value_mutation_and_roundtrip_preserve_normalized_config_and_fingerprint() {
         changed.cluster_config_fingerprint().unwrap(),
         baseline.cluster_config_fingerprint().unwrap()
     );
+}
+
+#[test]
+fn generated_yaml_keeps_remote_staleness_separate_from_local_failure_dampening() {
+    use crate::health::FailureDampener;
+    for stale in [3, 6, 30] {
+        let yaml = MINIMAL_YAML.replace(
+            "  timeout_ms: 500",
+            &format!("  timeout_ms: 500\n  stale_secs: {stale}"),
+        );
+        let implicit = parse_normalize(&yaml).unwrap();
+        let explicit = parse_normalize(&format!("{yaml}\nfailover_delay_secs: 0\n")).unwrap();
+        assert_eq!(implicit.effective_failover_delay_ticks(), 0);
+        assert_eq!(implicit.health.effective_stale_missed_probes(), stale);
+        assert_eq!(
+            implicit.cluster_config_fingerprint().unwrap(),
+            explicit.cluster_config_fingerprint().unwrap()
+        );
+        let mut health = FailureDampener::new(implicit.effective_failover_delay_ticks());
+        assert!(!health.observe(false));
+        assert!(health.observe(true));
+        assert!(!health.observe(false));
+        assert!(health.observe(true));
+        assert!(!health.observe(false));
+    }
 }

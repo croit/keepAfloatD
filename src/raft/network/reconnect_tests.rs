@@ -27,24 +27,28 @@ async fn fixture() -> (RaftNetworkImpl, TcpListener) {
     )
 }
 
-async fn attach_cached(network: &RaftNetworkImpl, listener: &TcpListener) -> TcpStream {
+async fn attach_cached(
+    network: &RaftNetworkImpl,
+    listener: &TcpListener,
+) -> crate::auth::Connection<TcpStream> {
     let stream = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
     let (remote, _) = listener.accept().await.unwrap();
-    *network.peers[&2].stream.lock().await = Some(stream);
+    *network.peers[&2].stream.lock().await = Some(crate::auth::test_connection(stream, true));
     *network.peers[&2].remote_replica.write().unwrap() = Some(crate::raft::types::test_replica(2));
-    remote
+    crate::auth::test_connection(remote, false)
 }
 
 async fn accept_preflight(
     listener: &TcpListener,
     fingerprint: ClusterConfigFingerprint,
-) -> TcpStream {
-    let (mut stream, _) = listener.accept().await.unwrap();
-    let (id, _, _) = read_handshake(&mut stream, 2, Some("network-test-secret"))
+) -> crate::auth::Connection<TcpStream> {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = read_handshake(stream, 2, Some("network-test-secret"))
         .await
         .unwrap();
+    let id = stream.peer.id;
     assert_eq!(id, 1);
     let body = read_framed_bounded(&mut stream, 65_536).await.unwrap();
     let request: ClusterStatusRequest = decode_payload(&body, Operation::Status).unwrap();
@@ -64,7 +68,7 @@ async fn accept_preflight(
 async fn first_vote_rpc_recovers_from_a_closed_cached_stream() {
     let (network, listener) = fixture().await;
     let mut old = attach_cached(&network, &listener).await;
-    old.shutdown().await.unwrap();
+    old.test_raw_mut().shutdown().await.unwrap();
     drop(old);
     let fingerprint = network.config_fingerprint;
     // Lifetime: one replacement connection; aborted if the regression returns early.
@@ -118,7 +122,7 @@ async fn reconnect_worker_replaces_a_peer_closed_idle_stream_without_rpc() {
     let _failures = network.start(raft.clone()).await.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(2), async {
         let mut original = accept_preflight(&listener, network.config_fingerprint).await;
-        original.shutdown().await.unwrap();
+        original.test_raw_mut().shutdown().await.unwrap();
         drop(original);
         let _replacement = accept_preflight(&listener, network.config_fingerprint).await;
     })
@@ -181,9 +185,9 @@ async fn start_background(network: &RaftNetworkImpl) -> (KafRaft, mpsc::Unbounde
 async fn closed_preflight<'a>(
     network: &'a RaftNetworkImpl,
     listener: &TcpListener,
-) -> tokio::sync::MutexGuard<'a, Option<TcpStream>> {
-    let (mut remote, _) = listener.accept().await.unwrap();
-    read_handshake(&mut remote, 2, Some("network-test-secret"))
+) -> tokio::sync::MutexGuard<'a, Option<crate::auth::Connection<TcpStream>>> {
+    let (remote, _) = listener.accept().await.unwrap();
+    let mut remote = read_handshake(remote, 2, Some("network-test-secret"))
         .await
         .unwrap();
     let body = read_framed_bounded(&mut remote, 65_536).await.unwrap();
@@ -200,13 +204,13 @@ async fn closed_preflight<'a>(
     write_framed(&mut remote, &encode(Operation::Status, &response).unwrap())
         .await
         .unwrap();
-    remote.shutdown().await.unwrap();
+    remote.test_raw_mut().shutdown().await.unwrap();
     drop(remote);
-    let cached = published.await;
+    let mut cached = published.await;
     let stream = cached
-        .as_ref()
+        .as_mut()
         .expect("successful preflight must publish a stream");
-    assert_eq!(stream.peek(&mut [0; 1]).await.unwrap(), 0);
+    assert_eq!(stream.test_raw().peek(&mut [0; 1]).await.unwrap(), 0);
     cached
 }
 
@@ -360,11 +364,11 @@ async fn retry_preflight_preserves_configuration_and_epoch_fences() {
         network.state_ref.write().await.cluster_epoch = Some(1);
         drop(attach_cached(&network, &listener).await);
         let rpc = vote(&network);
-        let (mut fresh, _) = listener.accept().await.unwrap();
-        let (_, epoch, _) = read_handshake(&mut fresh, 2, Some("network-test-secret"))
+        let (fresh, _) = listener.accept().await.unwrap();
+        let mut fresh = read_handshake(fresh, 2, Some("network-test-secret"))
             .await
             .unwrap();
-        assert_eq!(epoch, Some(1));
+        assert_eq!(fresh.peer.epoch, Some(1));
         read_framed_bounded(&mut fresh, 65_536).await.unwrap();
         let mut response = ClusterStatusResponse {
             config_fingerprint: Some(network.config_fingerprint),
@@ -392,7 +396,7 @@ async fn retry_preflight_preserves_configuration_and_epoch_fences() {
             "{err}"
         );
         assert_eq!(
-            fresh.read(&mut [0; 1]).await.unwrap(),
+            fresh.test_raw_mut().read(&mut [0]).await.unwrap(),
             0,
             "no Raft request after a failed preflight"
         );
@@ -429,8 +433,8 @@ async fn activation_during_preflight_discards_the_connection() {
         let (network, listener) = fixture().await;
         drop(attach_cached(&network, &listener).await);
         let rpc = vote(&network);
-        let (mut fresh, _) = listener.accept().await.unwrap();
-        read_handshake(&mut fresh, 2, Some("network-test-secret"))
+        let (fresh, _) = listener.accept().await.unwrap();
+        let mut fresh = read_handshake(fresh, 2, Some("network-test-secret"))
             .await
             .unwrap();
         read_framed_bounded(&mut fresh, 65_536).await.unwrap();
@@ -452,7 +456,7 @@ async fn activation_during_preflight_discards_the_connection() {
                 .to_string()
                 .contains("policy changed")
         );
-        assert_eq!(fresh.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(fresh.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
         assert!(network.peers[&2].stream.lock().await.is_none());
     }
 }
@@ -463,8 +467,8 @@ async fn reconnect_timeout_and_cancellation_clear_the_stream_slot() {
         let (network, listener) = fixture().await;
         drop(attach_cached(&network, &listener).await);
         let rpc = vote(&network);
-        let (mut fresh, _) = listener.accept().await.unwrap();
-        read_handshake(&mut fresh, 2, Some("network-test-secret"))
+        let (fresh, _) = listener.accept().await.unwrap();
+        let mut fresh = read_handshake(fresh, 2, Some("network-test-secret"))
             .await
             .unwrap();
         read_framed_bounded(&mut fresh, 65_536).await.unwrap();
@@ -478,7 +482,7 @@ async fn reconnect_timeout_and_cancellation_clear_the_stream_slot() {
             tokio::time::resume();
         }
         assert!(network.peers[&2].stream.lock().await.is_none());
-        assert_eq!(fresh.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(fresh.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
     }
 }
 
@@ -492,8 +496,8 @@ async fn retry_does_not_reset_the_original_rpc_deadline() {
     tokio::time::advance(Duration::from_millis(600)).await;
     tokio::time::resume();
     drop(old);
-    let (mut fresh, _) = listener.accept().await.unwrap();
-    read_handshake(&mut fresh, 2, Some("network-test-secret"))
+    let (fresh, _) = listener.accept().await.unwrap();
+    let mut fresh = read_handshake(fresh, 2, Some("network-test-secret"))
         .await
         .unwrap();
     read_framed_bounded(&mut fresh, 65_536).await.unwrap();
@@ -534,11 +538,15 @@ async fn rpc_deadline_includes_waiting_for_the_peer_lock() {
 async fn idle_probe_retains_live_channels_and_rejects_unsolicited_bytes() {
     let (network, listener) = fixture().await;
     let mut remote = attach_cached(&network, &listener).await;
-    let slot = network.peers[&2].stream.lock().await;
-    let stream = slot.as_ref().unwrap();
+    let mut slot = network.peers[&2].stream.lock().await;
+    let stream = slot.as_mut().unwrap();
     assert!(idle_stream_is_usable(stream));
-    remote.write_all(b"unexpected").await.unwrap();
-    stream.readable().await.unwrap();
+    remote
+        .test_raw_mut()
+        .write_all(b"unexpected")
+        .await
+        .unwrap();
+    stream.test_raw().readable().await.unwrap();
     assert!(!idle_stream_is_usable(stream));
 }
 
@@ -562,7 +570,7 @@ async fn background_reconnect_replaces_outdated_streams_without_peer_close() {
             drop(cached);
             tokio::time::advance(RECONNECT_RETRY_INTERVAL).await;
             let _replacement = accept_preflight(&listener, network.config_fingerprint).await;
-            assert_eq!(original.read(&mut [0; 1]).await.unwrap(), 0);
+            assert_eq!(original.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
             let cached = network.peers[&2].stream.lock().await;
             assert!(cached.is_some());
             assert!(

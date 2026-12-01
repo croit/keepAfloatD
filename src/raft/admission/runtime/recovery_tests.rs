@@ -284,13 +284,11 @@ async fn recovery_finishes_an_interrupted_committed_joint_promotion() {
         .unwrap();
     let cfg = nodes[follower_index].runtime.cfg.clone();
     nodes[follower_index].stop().await;
-    let (raft, network, state, _, _, controls) = crate::raft::start_raft(
-        cfg,
-        Arc::new(Vec::new()),
-        crate::listener::ListenerSource::Configured,
-    )
-    .await
-    .unwrap();
+    let listener = crate::listener::test_support::released_source(&cfg.raft_listen).await;
+    let (raft, network, state, _, _, controls) =
+        crate::raft::start_raft(cfg, Arc::new(Vec::new()), listener)
+            .await
+            .unwrap();
     nodes[follower_index] = RecoveryNode {
         runtime: controls.runtime(),
         raft,

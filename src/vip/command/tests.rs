@@ -138,3 +138,120 @@ async fn system_runner_keeps_status_and_output_timeouts() {
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 }
+
+#[tokio::test]
+async fn expired_writer_authority_never_starts_a_command() {
+    let runner = SystemCommandRunner {
+        children: crate::process::ChildTracker::default(),
+    };
+    let mut command = command("/bin/sh", &["-c", "exit 79"]);
+    let error = runner
+        .status_until(
+            &mut command,
+            Duration::from_millis(250),
+            tokio::time::Instant::now() - Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(runner.children.is_settled());
+}
+
+#[tokio::test]
+async fn authorized_writer_finishes_and_releases_its_kernel_deadline() {
+    let runner = SystemCommandRunner {
+        children: crate::process::ChildTracker::default(),
+    };
+    let mut command = command("/bin/sh", &["-c", "exit 7"]);
+    let status = runner
+        .status_until(
+            &mut command,
+            Duration::from_millis(250),
+            tokio::time::Instant::now() + Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(7));
+    assert!(runner.children.is_settled());
+}
+
+#[tokio::test]
+async fn scripted_leases_match_the_operation_and_preserve_actual_lifetimes() {
+    let runner = ScriptedRunner::default();
+    let base = ["-4", "addr", "replace", "192.0.2.57/32", "dev", "test0"];
+    let timeout = Duration::from_millis(250);
+    runner.expect_status(&command("ip", &base), timeout, Ok(ExitStatus::from_raw(0)));
+    let mut arguments = base.to_vec();
+    arguments.extend(["valid_lft", "11", "preferred_lft", "11"]);
+    let mut actual = command("ip", &arguments);
+    assert!(
+        runner
+            .status_until(&mut actual, timeout, tokio::time::Instant::now() + timeout)
+            .await
+            .unwrap()
+            .success()
+    );
+    runner.assert_finished();
+    assert!(
+        runner.calls()[0]
+            .arguments
+            .windows(2)
+            .any(|pair| pair == ["valid_lft", "11"])
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_command_and_owner_cannot_outlive_the_writer_deadline() {
+    let mut fixture = Command::new(std::env::current_exe().unwrap());
+    fixture
+        .args([
+            "--exact",
+            "vip::command::tests::stopped_writer_fixture",
+            "--nocapture",
+        ])
+        .env("KEEPAFLOATD_STOPPED_WRITER_FIXTURE", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = crate::process::run_status(&mut fixture, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+}
+
+#[tokio::test]
+async fn stopped_writer_fixture() {
+    if std::env::var_os("KEEPAFLOATD_STOPPED_WRITER_FIXTURE").is_none() {
+        return;
+    }
+    let runner = SystemCommandRunner {
+        children: crate::process::ChildTracker::default(),
+    };
+    let mut writer = command("/bin/sh", &["-c", "kill -STOP $PPID; kill -STOP $$"]);
+    let _ = runner
+        .status_until(
+            &mut writer,
+            Duration::from_millis(250),
+            tokio::time::Instant::now() + Duration::from_millis(100),
+        )
+        .await;
+    panic!("stopped owner survived its writer deadline");
+}
+
+#[tokio::test]
+async fn a_failed_writer_spawn_disarms_the_unused_deadline() {
+    let runner = SystemCommandRunner {
+        children: crate::process::ChildTracker::default(),
+    };
+    let mut writer = Command::new("/no-such-keepafloatd-writer");
+    let error = runner
+        .status_until(
+            &mut writer,
+            Duration::from_millis(250),
+            tokio::time::Instant::now() + Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(runner.children.is_settled());
+}

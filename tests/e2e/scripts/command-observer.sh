@@ -53,7 +53,10 @@ _command_observer_remove() {
     return 1
   fi
   if [[ "$observer_alive" == true ]]; then
-    _command_observer_docker kill --signal TERM "$observer_id" >/dev/null || failed=1
+    # A loaded runner can time out the request after delivering the signal; the exit
+    # check below decides, and a lost signal ends in SIGKILL and a missing final record.
+    _command_observer_docker kill --signal TERM "$observer_id" >/dev/null ||
+      _command_observer_event term_request_failed 1
     while (( SECONDS < until_stop )); do
       _command_observer_owned || { failed=1; break; }
       [[ "$observer_alive" == true ]] || break

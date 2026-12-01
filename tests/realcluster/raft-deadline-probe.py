@@ -24,27 +24,14 @@ def endpoint(value):
     return host.strip("[]"), int(port)
 
 
-def read_exact(stream, size):
-    result = bytearray()
-    while len(result) < size:
-        part = stream.recv(size - len(result))
-        if not part:
-            raise RuntimeError("authenticated status connection closed unexpectedly")
-        result.extend(part)
-    return bytes(result)
-
-
 def status(stream, node_id, fingerprint):
     body = auth_wire.encode_rpc("status", {
         "probe_from": node_id,
         "config_fingerprint": fingerprint,
         "supports_cancellation_safe_rpc_v1": True,
     })
-    stream.sendall(struct.pack("!I", len(body)) + body)
-    size = struct.unpack("!I", read_exact(stream, 4))[0]
-    if size > 65536:
-        raise RuntimeError("status response exceeds its protocol cap")
-    response = auth_wire.decode_rpc(read_exact(stream, size), "status")
+    stream.send_frame(body)
+    response = auth_wire.decode_rpc(stream.read_frame(65536), "status")
     if not response.get("initialized") or response.get("current_leader") is None:
         raise RuntimeError("target does not report an initialized cluster with a leader")
     return response
@@ -90,8 +77,7 @@ def run(config_path, target_id, status_only=False, legacy_rejection=False):
         try:
             stream.bind((source_host, 0))
             stream.connect((target_host, target_port))
-            auth_wire.client(stream, node_id, target_id, secret)
-            return stream
+            return auth_wire.client(stream, node_id, target_id, secret)
         except BaseException:
             stream.close()
             raise
@@ -112,16 +98,18 @@ def run(config_path, target_id, status_only=False, legacy_rejection=False):
         return
 
     streams = {}
+    sequences = {}
     try:
         # Start the idle socket last so earlier authentication round trips do not consume its
         # measured idle budget. Frame budgets begin when their first bytes are sent below.
         for mode in ("prefix", "body", "trickle", "idle"):
             stream = connect()
-            streams[mode] = stream
+            streams[mode] = stream.stream
             status(stream, node_id, fingerprint)
+            sequences[mode] = stream.send_sequence
         started = time.monotonic()
         streams["prefix"].sendall(b"\x00")
-        streams["body"].sendall(struct.pack("!I", 65536) + b"x")
+        streams["body"].sendall(struct.pack("!IQ", 65536, sequences["body"]) + b"x")
         streams["trickle"].sendall(b"\x00")
         pending = dict(streams)
         elapsed = {}

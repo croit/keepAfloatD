@@ -43,6 +43,7 @@ async fn completed_effect_authorization(
                 address,
                 32,
                 || authorization.check_applied(),
+                authorization.permit.deadline(),
                 &started
             ))
             .await
@@ -1073,7 +1074,7 @@ async fn assert_started_reassert_contention(resolution: ReassertResolution) {
                 .commands
                 .calls()
                 .iter()
-                .filter(|call| call.arguments == arguments)
+                .filter(|call| call.arguments.starts_with(&arguments))
                 .count()
                 == 2
             {
@@ -1123,7 +1124,7 @@ async fn assert_started_reassert_contention(resolution: ReassertResolution) {
         .commands
         .calls()
         .iter()
-        .filter(|call| call.arguments == arguments)
+        .filter(|call| call.arguments.starts_with(&arguments))
         .count();
     drop(reconcile);
     drop(held_state);
@@ -1280,7 +1281,7 @@ async fn assert_first_bind_state_checkpoint(pause_marker: bool, tracking_race: O
         .commands
         .calls()
         .iter()
-        .filter(|call| call.arguments == address_arguments)
+        .filter(|call| call.arguments.starts_with(&address_arguments))
         .count();
     drop(held_state);
     assert!(futures::poll!(reconcile.as_mut()).is_pending());

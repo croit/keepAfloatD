@@ -96,7 +96,7 @@ impl KafStorageState {
                 if pending.learner_applied.is_some() {
                     return KafResponse::Ok;
                 }
-                if !membership.learner_ids().any(|id| id == *consumer)
+                if !membership.non_write_voter_ids().any(|id| id == *consumer)
                     || membership.get_joint_config().len() != 1
                     || membership.voter_ids().collect::<BTreeSet<_>>()
                         != pending.plan.previous_voters

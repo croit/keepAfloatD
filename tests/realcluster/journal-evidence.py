@@ -21,6 +21,7 @@ PURGE = re.compile(
 )
 POLICY = re.compile(
     r"INFO keepafloatd::raft: runtime admission timing "
+    r"(?:cleanup_batch_size=[1-9][0-9]{0,11} )?"
     r"quarantine_ms=([0-9]{1,12}) vip_activation_ms=([0-9]{1,12}) "
     r"startup_safety_wait_ms=([0-9]{1,12})"
 )

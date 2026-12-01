@@ -32,13 +32,20 @@ import contextlib
 import importlib.util
 import io
 import sys
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location("pressure", sys.argv[1])
 pressure = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pressure)
+for transport in ("raft", "submit"):
+    assert pressure.payload(transport, 1) == b"KAFDAUTH\x04", "pressure must hold the current handshake open"
 base = ["pressure", "--endpoint", "fixture,192.0.2.1,1,raft",
         "--status", "unused-status", "--stop", "unused-stop"]
+run = AsyncMock()
+with patch.object(pressure, "run", run), patch.object(sys, "argv", base):
+    pressure.main()
+assert run.await_args.args[0].duration is None, "scenario-controlled pressure must not have a self-expiry window"
 cases = [(90, 32, True), (125, 9, True), (125, 64, True),
          (126, 32, False), (0, 32, False), (125, 8, False), (125, 65, False)]
 for duration, connections, accepted in cases:
@@ -54,6 +61,44 @@ for duration, connections, accepted in cases:
             assert accepted
         assert run.await_count == int(accepted)
     print(f"ok - pressure duration={duration} connections={connections} accepted={accepted}")
+
+async def check_pressure_lifecycle(duration):
+    snapshots = []
+    real_sleep = pressure.asyncio.sleep
+    clock = iter([0, 1000, 2000])
+    args = SimpleNamespace(endpoint=["fixture,192.0.2.1,1,raft"], connections=1,
+                           duration=duration, status="unused-status",
+                           stop=SimpleNamespace(exists=Mock(side_effect=[False, False, True])))
+
+    async def blocked_worker(*_):
+        await pressure.asyncio.Event().wait()
+
+    async def yield_once(_):
+        await real_sleep(0)
+
+    with patch.object(pressure, "worker", blocked_worker), \
+            patch.object(pressure, "time", SimpleNamespace(monotonic=lambda: next(clock))), \
+            patch.object(pressure.asyncio, "sleep", yield_once), \
+            patch.object(pressure, "write_status", side_effect=lambda _, state: snapshots.append(dict(state))), \
+            contextlib.redirect_stdout(io.StringIO()):
+        if duration is None:
+            await pressure.run(args)
+        else:
+            try:
+                await pressure.run(args)
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError("explicit pressure deadline must fail a stalled scenario")
+    assert snapshots[-1]["running"] is False
+    assert snapshots[-1]["worker_errors"] == []
+    if duration is None:
+        assert snapshots[-1]["elapsed"] == 2000
+
+pressure.asyncio.run(check_pressure_lifecycle(None))
+pressure.asyncio.run(check_pressure_lifecycle(1))
+print("ok - pressure follows scenario stop and retains explicit deadline cleanup")
+
 PY
 
 # Load only pure observation helpers, never daemon or namespace setup.

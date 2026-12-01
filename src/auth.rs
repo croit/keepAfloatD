@@ -1,4 +1,4 @@
-//! Mutual key-possession proof only: subsequent records remain plaintext and unauthenticated.
+//! Mutual authentication and connection-bound record protection.
 
 use hmac::{Hmac, Mac};
 use sha2::Digest;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAGIC: &[u8; 8] = b"KAFDAUTH";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const HELLO_BYTES: usize = 110;
 const DOMAIN: &[u8] = b"keepafloatd-mutual-auth\0";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -254,6 +254,7 @@ async fn verify_proof<S: AsyncRead + Unpin>(
         .map_err(|_| invalid("authentication proof mismatch"))
 }
 
+#[cfg(test)]
 pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: Peer,
@@ -274,6 +275,7 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     })?
 }
 
+#[cfg(test)]
 async fn client_with_nonce<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: Peer,
@@ -375,5 +377,62 @@ async fn server_bound_with_nonce<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests;
 
+mod record;
+pub(crate) use record::Connection;
+
+pub(crate) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    local: Peer,
+    target: u64,
+    secret: Option<&str>,
+    listener: Listener,
+) -> io::Result<Connection<S>> {
+    let authenticated = client_bound(&mut stream, local, target, secret, listener).await?;
+    Connection::new(stream, authenticated, secret, listener, true)
+}
+
+pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    local: Peer,
+    secret: Option<&str>,
+    listener: Listener,
+) -> io::Result<Connection<S>> {
+    let authenticated = server_bound(&mut stream, local, secret, listener).await?;
+    Connection::new(stream, authenticated, secret, listener, false)
+}
+
 #[cfg(test)]
-pub(crate) use tests::server;
+pub(crate) fn test_connection<S>(io: S, initiator: bool) -> Connection<S> {
+    Connection::new(
+        io,
+        AuthenticatedPeer {
+            peer: Peer::new(2, None, true),
+            binding: [0x43; 32],
+        },
+        Some("record-fixture-shared-key-0123456789"),
+        Listener::Raft,
+        initiator,
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn test_finish_connection<S>(
+    io: S,
+    authenticated: &AuthenticatedPeer,
+    secret: Option<&str>,
+    listener: Listener,
+    initiator: bool,
+) -> Connection<S> {
+    Connection::new(
+        io,
+        AuthenticatedPeer {
+            peer: authenticated.peer,
+            binding: authenticated.binding,
+        },
+        secret,
+        listener,
+        initiator,
+    )
+    .unwrap()
+}

@@ -9,7 +9,7 @@ use openraft::error::{RPCError, ReplicationClosed, StreamingError};
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{RPCOption, RPCTypes, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, OptionalSend};
 use std::future::Future;
@@ -39,15 +39,17 @@ impl RaftNetworkV2<TypeConfig> for RaftConnection {
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<TypeConfig>, RPCError<TypeConfig>> {
-        self.network
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        let response = self
+            .network
             .send_rpc(
                 self.target,
                 &rpc,
                 RPCTypes::AppendEntries,
                 option.hard_ttl(),
             )
-            .await
+            .await?;
+        super::append::decode_reply(&rpc, response)
     }
 
     async fn full_snapshot(

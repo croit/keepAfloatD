@@ -121,7 +121,7 @@ fn spawn_inbound_stream(
     source_admission: &crate::admission::ConnectionAdmission,
     frame_byte_budget: &FrameByteBudget,
     warnings: &WarningLimiter,
-    (mut stream, addr): (tokio::net::TcpStream, std::net::SocketAddr),
+    (stream, addr): (tokio::net::TcpStream, std::net::SocketAddr),
 ) {
     if !is_known_raft_source(&context.config, addr.ip()) {
         warn_limited!(
@@ -164,16 +164,10 @@ fn spawn_inbound_stream(
                 state.failover_semantics == crate::raft::FailoverSemantics::V2,
             );
             drop(state);
-            auth::server_bound(
-                &mut stream,
-                local,
-                cfg.cluster_secret.as_deref(),
-                Listener::Raft,
-            )
-            .await
+            auth::accept(stream, local, cfg.cluster_secret.as_deref(), Listener::Raft).await
         })
         .await;
-        let authenticated = match handshake {
+        let stream = match handshake {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => {
                 warn_limited!(
@@ -189,8 +183,8 @@ fn spawn_inbound_stream(
                 return;
             }
         };
-        let peer = authenticated.peer;
-        let channel_binding = authenticated.binding;
+        let peer = stream.peer;
+        let channel_binding = stream.binding;
         let (peer_id, peer_epoch, peer_supports_v2) = (peer.id, peer.epoch, peer.supports_v2);
         if !cfg.peers.iter().any(|peer| peer.id == peer_id) {
             warn_limited!(

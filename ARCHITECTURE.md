@@ -7,6 +7,12 @@ progress and generation-fenced VIP releases. Peer health staleness uses
 committed probe ticks, not wall-clock timestamps. Process-local runtime
 permission has a separate expiry and is never restored from a snapshot.
 
+The [runtime timing contract](docs/runtime-admission.md#separate-restart-and-vip-timers)
+and [kernel-expiry design](docs/vip-expiry-design.md) document the cold-start timing
+matrix, bounded cleanup and fingerprint-v5 policy fence. The clock-rate bound is
+1.25:1; release, stale-holder and expiry gates remain mandatory.
+Calculated safety floors and observed client recovery are separate measurements.
+
 ## 1. System overview
 
 `keepafloatd` is a small cluster-local control plane that elects which node should bind each VIP and then applies that decision through Linux networking commands on exactly one eligible owner at a time.
@@ -106,6 +112,7 @@ flowchart TB
     authenticated connections, with no legacy authentication fallback.
 - Composition root:
   - `src/main.rs` wires config, Raft, health publishing, submit listener, reconcile loop, and shutdown ordering.
+  - `src/process_runtime.rs` owns the Tokio executor. After daemon teardown it bounds the wait for remaining read-only filesystem work, so a stalled configuration read cannot hold process exit.
 
 The most important boundary is non-negotiable: the state machine never reads the network or the OS, and the OS layer never decides ownership on its own. If a proposed feature blurs that line, it is usually the wrong feature for this project.
 
@@ -310,7 +317,18 @@ accepted with that proof. Neither failure nor admission-only progress
 extends that deadline. Explicit rejection, local health loss, changed
 assignment or sealed authority revokes the witness. A proof received
 after expiry cannot revive old effects, even if the expiry worker has
-not yet run. Existing takeover and cleanup fences remain unchanged.
+not yet run. Fingerprint v4 bounds each address write by the accepted proof's
+original deadline. Finite kernel lifetimes and a CLOCK_BOOTTIME SIGKILL timer for
+a pending writer provide an effect-expiry tail independent of configured VIP
+count. The child is bound to its parent's death before exec; its reaper disarms
+the timer only after confirmed exit. Caller cancellation cannot disarm it.
+
+The local effect layer owns these Linux effects; the replicated placement state
+machine remains deterministic and does not read clocks or operate on addresses.
+The 4.75-second effect tail replaces cleanup-batch time in takeover and activation
+fences. Normal cleanup still uses bounded batches and verified release.
+Admission U/G/B and request-start deadlines are unchanged. See the
+[derivation and supported kernel model](docs/vip-expiry-design.md).
 
 ### Election stability with Pre-Vote
 
@@ -329,11 +347,12 @@ isolated follower's VIPs indefinitely: expiry or rejection of its local
 health proof still causes withdrawal, and the majority still reassigns
 stale holders under the existing ownership fences.
 
-A process suspended with SIGSTOP cannot remove its kernel addresses while
-stopped. After SIGCONT it must process the expired consensus proof and
-clean up before safely resuming VIP service. Pre-Vote does not provide
-external fencing of a suspended process or a zero-overlap guarantee
-during suspension.
+A userspace process suspended with SIGSTOP cannot run its cleanup, but its
+finite addresses expire in the running kernel. A pending writer is bounded by
+the independent kernel timer and parent-death signal. On resume, an expired
+proof cannot start a new write. Pre-Vote supplies neither mechanism.
+A suspended kernel/VM, unbounded kernel delays or unsupported clock rates still
+require external fencing; finite address lifetimes are not hardware fencing.
 
 Actual leader loss still requires an election. A reachable majority can
 pass Pre-Vote and elect a replacement once the old leader is no longer
@@ -433,6 +452,11 @@ Shutdown:
   resulting release generations within one `submit_timeout_ms` budget.
   Missing quorum or proof leaves peers on the stale-holder fallback.
   Failed cleanup or a fatal task error never publishes shutdown releases.
+- `src/config_reload.rs` classifies stable snapshots; its source reader polls the original YAML
+  path and its lifecycle supervisor replaces only local configuration. Shared policy, secrets,
+  physical identity, dry-run mode and address markers stay fenced. Old runtime cleanup completes before the
+  next runtime starts. Internal replacement does not send process-level `STOPPING=1`; it keeps
+  the PID but creates a fresh Raft boot identity and follows the normal admission fences.
 - `SIGINT` / `SIGTERM` request a clean stop. `SIGHUP` / `SIGQUIT` use the
   cleanup path and exit with status 1 for `Restart=on-failure`; configs
   are read by the new process, not reloaded in place.
@@ -502,7 +526,7 @@ sequenceDiagram
   LeaderSubmit-->>Submit: signed SubmitResponse with committed log ID
   Submit->>Submit: verify response MAC and current authority
   Note over Submit,Followers: JSON is plaintext; release records have a connection-bound MAC
-  Note over PeerNet,Followers: Ordinary Raft and status records have no record MAC
+  Note over PeerNet,Followers: Every record has a connection-bound MAC and sequence
 ```
 
 Raft peer transport (`src/raft/network.rs` and `src/raft/network/*`):
@@ -540,7 +564,7 @@ Raft peer transport (`src/raft/network.rs` and `src/raft/network/*`):
   - identity activation drops those missing-identity streams, and every following reconnect
     must complete the fingerprint preflight; neither path accepts the old authentication format
 - framed RPC payloads:
-  - 4-byte BE frame length
+  - 4-byte BE payload length, 8-byte BE per-direction sequence, JSON and 32-byte MAC
   - JSON object with exactly one operation key: `status`, `pre_vote`,
     `append_entries`, `install_snapshot`, `vote`, `admission`, or
     `admission_control`
@@ -550,11 +574,10 @@ Raft peer transport (`src/raft/network.rs` and `src/raft/network/*`):
     and malformed selected payloads fail without alternate decoding
   - payloads decode directly into concrete types, preserving full-width
     integers such as 128-bit cluster epochs
-  - tags identify operations but do not authenticate or encrypt records;
-    admission and management payloads carry separate connection- and
-    challenge-bound MACs
+  - operation keys select schemas after record MAC verification; admission
+    and management retain separate channel- and challenge-bound authorization MACs
 - concurrency model:
-  - each outbound peer link is `Mutex<Option<TcpStream>>`
+  - each outbound peer link is `Mutex<Option<Connection<TcpStream>>>`
   - a slow peer does not block every other peer
   - the listener admits at most 32 unauthenticated and 64 authenticated connection tasks
   - each configured peer contributes eight slots independently to each
@@ -601,7 +624,7 @@ Pre-Vote exchange (`src/raft/network/client.rs`, `src/raft/network/inbound.rs`):
   handshake, and completes the status preflight on that same connection.
   It neither reuses the replication stream nor trusts a cached capability
   or the ordinary reconnect path's legacy preflight shortcut.
-- Protocol version 3 requires `supports_pre_vote: true`. The client
+- Protocol version 4 requires `supports_pre_vote: true`. The client
   sends `{"pre_vote": <VoteRequest>}` and accepts only the matching
   `{"pre_vote": <VoteResponse>}` envelope, returning the peer's actual
   response, including a denial, to OpenRaft.
@@ -672,7 +695,8 @@ Shared handshake (`src/auth.rs`):
   Distinct proof roles prevent reflection, and listener binding prevents cross-protocol reuse.
 - RustCrypto HMAC verification uses constant-time `verify_slice`. OS entropy failure closes
   the attempt. Fresh independent nonces resist replay of recorded handshakes without a nonce
-  cache; this does not protect subsequent records from replay.
+  cache. Independent per-direction record counters and transcript binding protect
+  subsequent records from connection-local replay and cross-connection reuse.
 - Fixed-size buffers and pre-authentication admission quotas bound handshake memory. One
   five-second deadline covers the whole exchange, including partial I/O; shorter enclosing
   connect, probe or RPC budgets still apply. Failure or cancellation discards the connection,
@@ -691,16 +715,15 @@ Authentication and security boundary:
   exclusive cryptographic identity per node. Roster and source-IP
   checks bind the claimed node ID; key holders sharing one IP remain in the same trust boundary.
   Existing Raft payload validation and incarnation fences still apply.
-- There is no encryption. Ordinary Raft and status frames lack
-  post-authentication record integrity, sequencing and replay protection.
-  Admission records separately authenticate their channel, boots and
-  challenge. An active intermediary can relay a valid handshake, then read, modify,
-  inject or replay later JSON, including status fingerprints and capability assertions.
-  Authenticated hello metadata does not authenticate those records. Untrusted paths need an
-  authenticated encrypted VPN, IPsec or mTLS tunnel.
+- Records remain plaintext. Every request and response has an HMAC-SHA256 tag
+  bound to the protocol, listener, direction, handshake transcript, sequence,
+  payload length and exact JSON bytes. Invalid records fail before decoding;
+  cancellation and partial I/O poison the connection. Admission records retain
+  their separate channel, boot and challenge authorization checks. Use an
+  authenticated encrypted VPN, IPsec or mTLS tunnel where confidentiality matters.
 - Recorded proofs permit offline guessing of weak keys. Use a unique high-entropy random
   secret; meeting the minimum length alone does not ensure entropy.
-- Both listeners require protocol version 3 and reject earlier versions without
+- Both listeners require protocol version 4 and reject earlier versions without
   negotiation or fallback. Admission is required in addition to authentication.
   Upgrades require a full-cluster stop, verification that every VIP is released,
   replacement of all binaries, then restart on the same version. Include offline members
@@ -721,8 +744,17 @@ Runtime admission and diskless restart (`src/raft/admission/`,
   It supplies no permission. Cold formation requires the exact
   consenting cohort and a configured physical majority.
 - Replacement membership is a committed operation: prepare, learner
-  catch-up, applied acknowledgement, then membership promotion. History
-  and snapshots never restore a process-local admission lease.
+  catch-up, applied acknowledgement, joint consensus, then final promotion.
+  OpenRaft 0.10.0 can omit joint consensus when old and new majorities
+  intersect. The runtime explicitly appends the joint membership with a
+  last-membership-log precondition, preserving the admission barrier even
+  for four-voter replacements. History and snapshots never restore a
+  process-local admission lease.
+- The append adapter preserves the wire response variants and exact partial
+  acknowledgement boundary. Conflict hints remain local to OpenRaft.
+  Transfer votes name an admitted exact boot and must be committed; OpenRaft
+  checks whether that vote actually authorizes a lease override. An old
+  boolean transfer flag grants no authority.
 - Renewal is tied to freshly challenged, locally applied progress.
   Admission-only progress does not alter service health or probe ticks.
   Real health reports retain their request-start freshness deadline.
@@ -766,8 +798,7 @@ Model:
 - One file per process.
 - Cluster-wide invariants that must match on every node:
   - `peers`
-  - effective `vips` (including prefix and resolved interface name;
-    interface names must match across hosts, not just the network reached)
+  - effective VIP addresses and prefixes
   - `health.interval_ms`
   - effective missed-probe staleness threshold derived from `health.stale_secs`
   - `failover_delay_secs`
@@ -781,6 +812,7 @@ Model:
   - `node_id`
   - `raft_listen`
   - `client_submit_listen`
+  - VIP interface/VLAN device mapping
   - `health.command`
   - `health.timeout_ms`
   - `submit_timeout_ms`
@@ -791,9 +823,13 @@ Model:
 - Cluster formation is automatic - see "Cluster formation" above.
 
 Local listen addresses must equal this node's advertised roster entries.
-`eth0.100` and `eth0` plus `vlan: 100` are equivalent effective VIP
-interfaces; `eth0.100` and `ens3.100` are not. Devices must already exist
-when used; keepAfloatD does not create or rename them.
+Each node resolves its own effective VIP interfaces. `eth0.100` and
+`eth0` plus `vlan: 100` select the same local device; another member may
+use `ens3.100`. Devices must already exist and reach the intended client
+network; keepAfloatD does not create, rename or verify their connectivity.
+Fingerprint version 2 excludes these local mappings. Version 1 peers are
+incompatible and require a coordinated full-stop upgrade with verified
+VIP cleanup, as described in the operations guide.
 
 Defaults and normalization at load time:
 

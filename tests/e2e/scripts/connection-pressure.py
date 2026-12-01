@@ -34,7 +34,7 @@ def payload(transport, mode):
         return b"\x00"
     if mode == 1:
         # A partial versioned hello holds only a bounded pre-authentication slot.
-        return b"KAFDAUTH\x03"
+        return b"KAFDAUTH\x04"
     return b"OBSOLETE"
 
 
@@ -104,7 +104,7 @@ async def run(args):
     try:
         while not stopped.is_set() and not args.stop.exists():
             state["elapsed"] = round(time.monotonic() - started, 2)
-            if state["elapsed"] >= args.duration:
+            if args.duration is not None and state["elapsed"] >= args.duration:
                 raise TimeoutError("pressure scenario did not stop before its deadline")
             for task in tasks:
                 if task.done():
@@ -135,12 +135,13 @@ def main():
     parser.add_argument("--endpoint", action="append", required=True)
     parser.add_argument("--status", type=Path, required=True)
     parser.add_argument("--stop", type=Path, required=True)
-    parser.add_argument("--duration", type=int, default=90)
+    parser.add_argument("--duration", type=int,
+                        help="Optional safety limit in seconds; otherwise wait for the stop file")
     parser.add_argument("--connections", type=int, default=32)
     args = parser.parse_args()
-    # The three-VIP fallback adds 34.5 seconds to the 90-second pressure window.
-    if not 9 <= args.connections <= 64 or not 1 <= args.duration <= 125:
-        parser.error("connections must be 9 to 64 and duration 1 to 125 seconds")
+    if (not 9 <= args.connections <= 64
+            or (args.duration is not None and not 1 <= args.duration <= 125)):
+        parser.error("connections must be 9 to 64; optional duration must be 1 to 125 seconds")
     asyncio.run(run(args))
 
 

@@ -22,26 +22,34 @@
 mod announce;
 mod command;
 mod effects;
+mod lease;
 mod notify;
 mod ownership;
 mod reconcile;
 mod secondary;
+mod shutdown;
+#[cfg(test)]
+mod shutdown_tests;
 mod startup;
 pub(crate) mod takeover;
 #[cfg(test)]
 mod test_support;
 mod witness;
 
+pub(crate) use lease::expiry_budget;
 pub(crate) use reconcile::RECONCILE_TICK;
 pub use reconcile::run_reconcile_loop;
 #[cfg(test)]
 use reconcile::should_publish_release;
 pub(crate) use secondary::warn_ipv4_secondary_removal;
+#[cfg(test)]
+use shutdown::SHUTDOWN_UNBIND_ATTEMPTS;
+pub(crate) use shutdown::{CLEANUP_CONCURRENCY, SHUTDOWN_VIP_BUDGET, cleanup_budget};
 
 use crate::config::VipAddr;
 use crate::raft::store::VipAssignment;
 use effects::presence_probe_command;
-use effects::{IP_COMMAND_TIMEOUT, bind_command_arguments, delete_command, verify_delete_result};
+use effects::{IP_COMMAND_TIMEOUT, delete_command, verify_delete_result};
 #[cfg(test)]
 use effects::{ensure_failed_delete_is_absent, ip_family, presence_probe_target};
 pub(crate) use notify::VipState;
@@ -102,6 +110,8 @@ const fn startup_effects_may_arm(
 /// All process invocations use `tokio::process::Command` so the daemon's tokio runtime is not
 /// blocked while `ip`, `arping` or `ndptool` runs.
 pub struct LocalVip {
+    #[cfg(test)]
+    health_observation: std::sync::Mutex<Option<test_support::HealthObservation>>,
     bound: RwLock<HashSet<IpAddr>>,
     pending_first_bind: RwLock<HashSet<IpAddr>>,
     announcements: announce::Announcements,
@@ -149,6 +159,8 @@ impl LocalVip {
             children: children.clone(),
         });
         Arc::new(Self {
+            #[cfg(test)]
+            health_observation: std::sync::Mutex::default(),
             runner: runner.clone(),
             children,
             needs_recleanup: RwLock::new(HashSet::new()),
@@ -215,7 +227,14 @@ impl LocalVip {
     pub async fn bind(&self, iface: &str, ip: IpAddr, prefix: u8) -> anyhow::Result<()> {
         let started = std::sync::atomic::AtomicBool::new(false);
         if self
-            .bind_kernel(iface, ip, prefix, || async { true }, &started)
+            .bind_kernel(
+                iface,
+                ip,
+                prefix,
+                || async { true },
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                &started,
+            )
             .await?
             == Some(true)
         {
@@ -230,6 +249,7 @@ impl LocalVip {
         ip: IpAddr,
         prefix: u8,
         authorized: impl Fn() -> F,
+        proof_deadline: tokio::time::Instant,
         mutation_started: &std::sync::atomic::AtomicBool,
     ) -> anyhow::Result<Option<bool>> {
         if !authorized().await {
@@ -297,13 +317,18 @@ impl LocalVip {
         if !authorized().await {
             return Ok(None);
         }
+        let lease = lease::AddressLease::prepare(proof_deadline)?;
         let mut address_command = Command::new("ip");
         address_command
-            .args(bind_command_arguments(ip, prefix, iface))
+            .args(lease.arguments(ip, prefix, iface))
             .kill_on_drop(true);
         let bind_error = match self
             .runner
-            .status(&mut address_command, IP_COMMAND_TIMEOUT)
+            .status_until(
+                &mut address_command,
+                IP_COMMAND_TIMEOUT,
+                lease.writer_deadline(),
+            )
             .await
         {
             Ok(status) if status.success() => None,
@@ -474,75 +499,6 @@ impl LocalVip {
         Ok(())
     }
 
-    /// Remove every address this instance currently has bound.
-    ///
-    /// Enqueue release hooks without delaying cleanup. At daemon stop, call
-    /// `shutdown_notifications` after cleanup and ownership handoff to drain the worker.
-    pub async fn unbind_all(
-        &self,
-        vips: &[(VipAddr, String)],
-        notify: Option<&str>,
-        dry_run: bool,
-        shutdown_state: VipState,
-    ) -> anyhow::Result<()> {
-        self.unbind_all_with_progress(vips, notify, dry_run, shutdown_state, || {})
-            .await
-    }
-
-    pub(crate) async fn unbind_all_with_progress(
-        &self,
-        vips: &[(VipAddr, String)],
-        notify: Option<&str>,
-        dry_run: bool,
-        shutdown_state: VipState,
-        mut progress: impl FnMut(),
-    ) -> anyhow::Result<()> {
-        let mut failures = Vec::new();
-        for (vip, iface) in vips {
-            progress();
-            let was_bound = notify.is_some() && self.is_confirmed_bound(vip.addr).await;
-            let mut unbound = false;
-            for attempt in 1..=SHUTDOWN_UNBIND_ATTEMPTS {
-                match self.unbind(iface, vip.addr, vip.prefix).await {
-                    Ok(()) => {
-                        unbound = true;
-                        break;
-                    }
-                    Err(e) if attempt < SHUTDOWN_UNBIND_ATTEMPTS => {
-                        tracing::warn!(
-                            target: "keepafloatd::vip",
-                            "unbind_all: {}/{} on {iface}: {e}; retrying ({attempt}/{SHUTDOWN_UNBIND_ATTEMPTS})",
-                            vip.addr,
-                            vip.prefix
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "keepafloatd::vip",
-                            "unbind_all: {}/{} on {iface}: {e}; exhausted {SHUTDOWN_UNBIND_ATTEMPTS} attempts",
-                            vip.addr,
-                            vip.prefix
-                        );
-                        failures.push(format!("{}/{} on {iface}: {e}", vip.addr, vip.prefix));
-                    }
-                }
-            }
-            if unbound
-                && was_bound
-                && let Some(script) = notify
-            {
-                self.notify_transition(script, &vip.addr.to_string(), shutdown_state, dry_run)
-                    .await;
-            }
-        }
-        anyhow::ensure!(
-            failures.is_empty(),
-            "shutdown left VIP cleanup failures: {}",
-            failures.join("; ")
-        );
-        Ok(())
-    }
-
     /// Submit a best-effort transition to the instance's ordered, bounded hook queue.
     pub(crate) async fn notify_transition(
         &self,
@@ -576,13 +532,6 @@ impl LocalVip {
         v
     }
 }
-
-/// Immediate retries recover from interrupted commands without an unbounded shutdown loop.
-const SHUTDOWN_UNBIND_ATTEMPTS: usize = 3;
-
-/// Address and marker deletion, each with verification, for every permitted attempt.
-pub(crate) const SHUTDOWN_VIP_BUDGET: std::time::Duration =
-    effects::DELETE_BUDGET.saturating_mul(2 * SHUTDOWN_UNBIND_ATTEMPTS as u32);
 
 #[cfg(test)]
 mod tests {
@@ -806,50 +755,60 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_progress_covers_every_vip_and_all_verification_retries() {
+        use super::IP_COMMAND_TIMEOUT;
+        use std::sync::Arc;
+        use tokio::process::Command;
         let local = LocalVip::new(false);
         let table: Vec<_> = (1..=20)
             .map(|suffix| (VipAddr::host(ip4(192, 0, 2, suffix)), "test0".to_owned()))
             .collect();
+        let attempts = Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeMap::from_iter(table.iter().map(|(vip, _)| (vip.addr, 0))),
+        ));
         for (vip, _) in &table {
             local.bound.write().await.insert(vip.addr);
             let mut address_deletes = Vec::new();
             let mut address_probes = Vec::new();
-            let mut marker_deletes = Vec::new();
-            let mut marker_probes = Vec::new();
-            for attempt in 1..=super::SHUTDOWN_UNBIND_ATTEMPTS {
+            let mut marker_delete = Command::new("ip");
+            marker_delete.args(super::effects::marker_route_delete_arguments(vip.addr, 246));
+            let mut marker_probe = Command::new("ip");
+            marker_probe.args(super::effects::marker_route_probe_arguments(vip.addr));
+            for _ in 0..super::SHUTDOWN_UNBIND_ATTEMPTS {
                 address_deletes.push(Ok(ExitStatus::from_raw(2 << 8)));
                 address_probes.push(Ok(Output {
                     status: ExitStatus::from_raw(0),
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                 }));
-                marker_deletes.push(Ok(ExitStatus::from_raw(2 << 8)));
-                let stdout = if attempt == super::SHUTDOWN_UNBIND_ATTEMPTS {
-                    b"[]".to_vec()
-                } else {
-                    format!(
-                        r#"[{{"type":"throw","dst":"{}","protocol":246,"table":10246}}]"#,
-                        vip.addr
-                    )
-                    .into_bytes()
-                };
-                marker_probes.push(Ok(Output {
-                    status: ExitStatus::from_raw(0),
-                    stdout,
-                    stderr: Vec::new(),
-                }));
+                let address = vip.addr;
+                let counts = attempts.clone();
+                local.commands.expect_status_future(
+                    &marker_delete,
+                    IP_COMMAND_TIMEOUT,
+                    async move {
+                        *counts.lock().unwrap().get_mut(&address).unwrap() += 1;
+                        Ok(ExitStatus::from_raw(2 << 8))
+                    },
+                );
+                let counts = attempts.clone();
+                // #52: concurrent probes read one shared route table, not per-VIP reply queues.
+                local.commands.expect_output_future(&marker_probe, IP_COMMAND_TIMEOUT, async move {
+                    let routes: Vec<_> = counts.lock().unwrap().iter()
+                        .filter(|(_, count)| **count < super::SHUTDOWN_UNBIND_ATTEMPTS)
+                        .map(|(address, _)| serde_json::json!({
+                            "type": "throw", "dst": address.to_string(), "protocol": 246, "table": 10246,
+                        })).collect();
+                    Ok(Output {
+                        status: ExitStatus::from_raw(0),
+                        stdout: serde_json::to_vec(&routes).unwrap(), stderr: Vec::new(),
+                    })
+                });
             }
             local
                 .force_unbind_results(("test0", vip.addr, vip.prefix), address_deletes)
                 .await;
             local
                 .force_unbind_probe_results(vip.addr, address_probes)
-                .await;
-            local
-                .force_marker_delete_results(vip.addr, marker_deletes)
-                .await;
-            local
-                .force_marker_delete_probe_results(vip.addr, marker_probes)
                 .await;
         }
         let mut checkpoints = 0;
@@ -863,6 +822,13 @@ mod tests {
         assert!(local.bound_addrs().await.is_empty());
         assert_eq!(local.remaining_forced_unbind_results().await, 0);
         assert_eq!(local.remaining_marker_delete_results().await, 0);
+        assert!(
+            attempts
+                .lock()
+                .unwrap()
+                .values()
+                .all(|count| *count == super::SHUTDOWN_UNBIND_ATTEMPTS)
+        );
         local.commands.assert_finished();
         assert_eq!(super::SHUTDOWN_VIP_BUDGET, Duration::from_secs(12));
     }
@@ -1605,6 +1571,13 @@ mod tests {
             .await;
             vip.force_marker_delete_results(ip4(192, 0, 2, 30), vec![Ok(ExitStatus::from_raw(0))])
                 .await;
+            vip.force_unbind_probe_results(
+                ip4(192, 0, 2, 30),
+                (0..if deleted { 1 } else { 2 })
+                    .map(|_| Ok(delete_probe_output(true, b"")))
+                    .collect(),
+            )
+            .await;
             let table = [(VipAddr::host(ip4(192, 0, 2, 30)), "test0".into())];
             vip.startup_cleanup(&table).await.unwrap();
 
@@ -2077,6 +2050,8 @@ mod tests {
         vip.force_marker_delete_results(ip4(192, 0, 2, 30), vec![Ok(ExitStatus::from_raw(0))])
             .await;
 
+        vip.force_unbind_probe_results(ip4(192, 0, 2, 30), vec![Ok(success(b""))])
+            .await;
         vip.startup_cleanup(&[]).await.unwrap();
 
         assert!(!vip.has_forced_startup_delete_result().await);
@@ -2184,6 +2159,8 @@ mod tests {
         vip.force_marker_delete_results(ip4(192, 0, 2, 99), vec![Ok(ExitStatus::from_raw(0))])
             .await;
 
+        vip.force_unbind_probe_results(ip4(192, 0, 2, 99), vec![Ok(success(b""))])
+            .await;
         vip.startup_cleanup(&[]).await.unwrap();
 
         assert!(vip.has_forced_startup_delete_result().await);
@@ -2212,6 +2189,8 @@ mod tests {
         vip.force_marker_delete_probe_results(ip4(192, 0, 2, 99), vec![Ok(success(br#"[]"#))])
             .await;
 
+        vip.force_unbind_probe_results(ip4(192, 0, 2, 99), vec![Ok(success(b""))])
+            .await;
         vip.startup_cleanup(&[]).await.unwrap();
     }
 
@@ -2233,6 +2212,8 @@ mod tests {
         vip.force_marker_delete_probe_results(ip4(192, 0, 2, 99), vec![Ok(success(marker))])
             .await;
 
+        vip.force_unbind_probe_results(ip4(192, 0, 2, 99), vec![Ok(success(b""))])
+            .await;
         assert!(vip.startup_cleanup(&[]).await.is_err());
     }
 
@@ -2264,6 +2245,8 @@ mod tests {
         )
         .await;
 
+        vip.force_unbind_probe_results(ip4(192, 0, 2, 99), vec![Ok(success(b""))])
+            .await;
         assert!(vip.startup_cleanup(&[]).await.is_err());
     }
 

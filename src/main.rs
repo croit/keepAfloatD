@@ -8,7 +8,9 @@
 //!    With `--cleanup-only`, exit here without starting the daemon or health checks.
 //! 3. Build the Raft runtime, start the peer transport and submit listener.
 //! 4. Spawn the health-publishing task and the VIP reconciliation loop.
-//! 5. Block on `SIGINT`, `SIGTERM`, `SIGHUP` or `SIGQUIT`. On signal: stop the reconcile loop, run
+//! 5. Observe stable local YAML changes and process signals. A local update runs the cleanup
+//!    path before starting a new runtime in the same process. On `SIGINT`, `SIGTERM`, `SIGHUP`
+//!    or `SIGQUIT`: stop the reconcile loop, run
 //!    [`vip::LocalVip::unbind_all`] to remove every VIP this process bound, publish a bounded
 //!    ownership handoff, then shut down submit and Raft. `SIGHUP` and `SIGQUIT` request
 //!    a restart by returning a failure status after cleanup, and so does a VIP command that
@@ -20,6 +22,7 @@ mod admission;
 mod auth;
 mod bind_policy;
 mod config;
+mod config_reload;
 mod connection_admission;
 mod consensus_freshness;
 mod frame;
@@ -28,6 +31,7 @@ mod health;
 mod health_publication;
 mod listener;
 mod process;
+mod process_runtime;
 mod raft;
 mod runtime_permission;
 #[cfg(not(test))]
@@ -167,6 +171,18 @@ fn finish_daemon_run(
     }
 }
 
+fn finish_runtime_run(
+    stop_reason: StopReason,
+    lifecycle_failures: Vec<String>,
+    late_fatal: Option<FatalReason>,
+) -> anyhow::Result<Option<FatalReason>> {
+    let stop_reason = match stop_reason {
+        StopReason::Complete(None) => StopReason::Complete(late_fatal),
+        reason => reason,
+    };
+    finish_daemon_run(stop_reason, lifecycle_failures)
+}
+
 #[cfg(not(test))]
 #[derive(Parser, Debug)]
 #[command(name = "keepafloatd", version)]
@@ -183,8 +199,12 @@ struct Cli {
 }
 
 #[cfg(not(test))]
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    process_runtime::run(run_main(), std::time::Duration::from_secs(2))
+}
+
+#[cfg(not(test))]
+async fn run_main() -> anyhow::Result<()> {
     // Plain output: the daemon's home is systemd, whose journal already timestamps every
     // line and is not a TTY. ANSI colour codes and an RFC3339 timestamp would both be
     // captured verbatim into the journal as noise, so disable them unconditionally.
@@ -203,30 +223,66 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(shutdown::Signals::install().context("install shutdown signals")?)
     };
-    let cfg = Config::load_path(&cli.config).context("load config")?;
-    let vip_table: Arc<Vec<_>> = Arc::new(cfg.sorted_vips());
-    let vip_local = vip::LocalVip::new_with_address_protocol(cfg.dry_run, cfg.address_protocol);
-
-    let Some(signals) = signals else {
-        vip::warn_ipv4_secondary_removal(vip_table.as_ref(), cfg.dry_run).await;
+    let shutdown = async move {
+        match signals {
+            Some(signals) => signals.wait().await,
+            None => std::future::pending::<anyhow::Result<()>>().await,
+        }
+    };
+    tokio::pin!(shutdown);
+    let Some(cfg) = config::startup::load(cli.config.clone().into(), &mut shutdown)
+        .await
+        .context("load config")?
+    else {
+        return Ok(());
+    };
+    if cli.cleanup_only {
+        let vip_table = cfg.sorted_vips();
+        let vip_local = vip::LocalVip::new_with_address_protocol(cfg.dry_run, cfg.address_protocol);
+        vip::warn_ipv4_secondary_removal(&vip_table, cfg.dry_run).await;
         vip_local
-            .startup_cleanup(vip_table.as_ref())
+            .startup_cleanup(&vip_table)
             .await
             .context("cleanup-only VIP cleanup")?;
         tracing::info!("cleanup-only VIP cleanup complete");
         return Ok(());
     };
 
-    let mut signal_result = Ok(());
-    let fatal_reason = run(cfg, vip_table, vip_local, async {
-        signal_result = signals.wait().await;
-    })
+    let fatal_reason = config_reload::supervise(
+        cfg,
+        config_reload::FileSource::from_path(cli.config.into()),
+        ConfiguredRunner,
+        shutdown,
+    )
     .await?;
     if let Some(reason) = fatal_reason {
         // Every task has stopped and every locally tracked VIP has been removed at this point.
         std::process::exit(reason.exit_code());
     }
-    signal_result
+    Ok(())
+}
+
+#[cfg(not(test))]
+struct ConfiguredRunner;
+
+#[cfg(not(test))]
+impl config_reload::Runner for ConfiguredRunner {
+    type Outcome = FatalReason;
+
+    async fn run(
+        &mut self,
+        config: Arc<Config>,
+        shutdown: impl Future<Output = config_reload::RuntimeStop>,
+    ) -> anyhow::Result<Option<FatalReason>> {
+        tracing::info!(
+            state = "applied",
+            "starting runtime with validated configuration"
+        );
+        let table = Arc::new(config.sorted_vips());
+        let local =
+            vip::LocalVip::new_with_address_protocol(config.dry_run, config.address_protocol);
+        run(config, table, local, shutdown).await
+    }
 }
 
 /// Wire up the full daemon - orphan VIP cleanup, Raft transport + auto-formation, the submit
@@ -240,7 +296,7 @@ async fn run(
     cfg: Arc<Config>,
     vip_table: Arc<Vec<(VipAddr, String)>>,
     vip_local: Arc<vip::LocalVip>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = impl Into<config_reload::RuntimeStop>>,
 ) -> anyhow::Result<Option<FatalReason>> {
     run_with_listeners(
         cfg,
@@ -257,7 +313,7 @@ async fn run_with_listeners(
     cfg: Arc<Config>,
     vip_table: Arc<Vec<(VipAddr, String)>>,
     vip_local: Arc<vip::LocalVip>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = impl Into<config_reload::RuntimeStop>>,
     raft_listener: listener::ListenerSource,
     submit_listener: listener::ListenerSource,
 ) -> anyhow::Result<Option<FatalReason>> {
@@ -278,7 +334,7 @@ async fn run_with_probe(
     cfg: Arc<Config>,
     vip_table: Arc<Vec<(VipAddr, String)>>,
     vip_local: Arc<vip::LocalVip>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = impl Into<config_reload::RuntimeStop>>,
     raft_listener: listener::ListenerSource,
     submit_listener: listener::ListenerSource,
     probe: impl health_publication::Probe,
@@ -351,8 +407,12 @@ async fn run_with_probe(
     ));
 
     tokio::pin!(shutdown);
+    let mut process_stopping = true;
     let (stop_reason, finished_task) = tokio::select! {
-        _ = &mut shutdown => (StopReason::Complete(None), FinishedTask::None),
+        intent = &mut shutdown => {
+            process_stopping = intent.into() == config_reload::RuntimeStop::Process;
+            (StopReason::Complete(None), FinishedTask::None)
+        },
         reason = fatal_rx.recv() => match reason {
             Some(reason) => (StopReason::Complete(Some(reason)), FinishedTask::None),
             None => (
@@ -407,8 +467,14 @@ async fn run_with_probe(
         ),
     };
 
-    stop_budget::stopping();
+    // #51: a runtime replacement must not announce that the live process is stopping.
+    if process_stopping {
+        stop_budget::stopping();
+    }
     let mut lifecycle_failures = Vec::new();
+    if !process_stopping && !control_tasks.runtime().withdraw_admission_status() {
+        lifecycle_failures.push("could not withdraw old-runtime admission status".into());
+    }
     if finished_task != FinishedTask::Vip {
         let result = stop_daemon_task("VIP reconciliation", &mut vip_task).await;
         record_optional_failure(&mut lifecycle_failures, result);
@@ -480,5 +546,11 @@ async fn run_with_probe(
         lifecycle_failures.push(format!("Raft shutdown: {error:?}"));
     }
 
-    finish_daemon_run(stop_reason, lifecycle_failures)
+    // #51: the guard can finish while the old runtime is being cleaned up.
+    let late_fatal = if process_stopping {
+        None
+    } else {
+        fatal_rx.try_recv().ok()
+    };
+    finish_runtime_run(stop_reason, lifecycle_failures, late_fatal)
 }

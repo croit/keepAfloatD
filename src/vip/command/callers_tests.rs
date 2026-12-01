@@ -68,6 +68,11 @@ async fn bind_reassert_and_unbind_use_exact_commands_and_budgets() {
         drop(finish);
         assert!(local.bound_addrs().await.is_empty());
         local.commands.assert_finished();
+        let bind = if address.is_ipv4() {
+            format!("{bind} valid_lft 30 preferred_lft 30")
+        } else {
+            format!("{bind} valid_lft 30")
+        };
         let calls: Vec<_> = local
             .commands
             .calls()
@@ -121,6 +126,9 @@ async fn startup_runs_concurrent_inventory_before_ordered_cleanup() {
             .commands
             .expect_status(&ip(command), BUDGET, Ok(ExitStatus::from_raw(0)));
     }
+    local
+        .commands
+        .expect_output(&ip("-4 -o addr show to 192.0.2.99"), BUDGET, output(b""));
     let table = [(VipAddr::host("192.0.2.98".parse().unwrap()), "test0".into())];
     let mut cleanup = Box::pin(local.startup_cleanup(&table));
     assert!(futures::poll!(&mut cleanup).is_pending());
@@ -135,9 +143,13 @@ async fn startup_runs_concurrent_inventory_before_ordered_cleanup() {
     cleanup.await.unwrap();
     local.commands.assert_finished();
     let calls = local.commands.calls();
-    assert_eq!(calls.len(), 6);
+    assert_eq!(calls.len(), 7);
+    assert!(
+        calls[5].capture,
+        "absence must be checked before marker deletion"
+    );
     assert_eq!(
-        calls[5].arguments,
+        calls[6].arguments,
         ip("-4 route del table 10245 throw 192.0.2.99/32 proto 245")
             .as_std()
             .get_args()

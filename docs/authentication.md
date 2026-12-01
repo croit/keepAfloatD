@@ -2,8 +2,8 @@
 
 Both TCP listeners require the same versioned HMAC-SHA256 handshake before
 status, Raft or submit frames. The configured secret is never transmitted.
-Protocol version 3 binds exact boot identities and adds runtime admission
-to explicitly tagged requests and responses. Earlier versions are rejected, with
+Protocol version 4 adds connection-bound integrity and sequencing to every
+request and response, retaining exact boot identities and runtime admission. Earlier versions are rejected, with
 no negotiation or fallback. Upgrades require a full-cluster stop,
 verification that all VIPs are released, and restart of every member on
 the same version. Include offline members before they can rejoin.
@@ -17,16 +17,18 @@ also equal the authenticated initiator. Raft retains its existing payload
 validation and incarnation checks. Same-IP key holders are not independent
 cryptographic identities.
 
-All records remain plaintext. Admission, admission-management and release records
-have a role-specific MAC bound to the connection, exact boots and request
-challenge. Ordinary Raft RPCs and status replies do not have a per-record
-MAC, encryption, authenticated sequencing or RPC replay defense.
-An active intermediary can transparently relay a valid handshake and then
-read, modify, inject or replay later messages, including configuration
-fingerprints and capability assertions in status replies. Authenticated hello
-metadata does not authenticate those later JSON records. Use an authenticated
-encrypted VPN, IPsec or mTLS tunnel on untrusted paths. Mutual authentication
-does not make an untrusted network safe.
+Every record has a connection-bound HMAC-SHA256 tag and a per-direction
+sequence. Modified, duplicated, missing or reordered records fail before JSON
+decode or dispatch. Fresh transcript bindings prevent reuse across connections;
+listener and direction binding prevent substitution and reflection. Admission,
+management and release also retain their payload-level authorization MACs,
+exact boots and request challenges.
+
+Records remain plaintext. A network observer can read their contents and an
+intermediary can delay or suppress traffic. Use an authenticated encrypted VPN,
+IPsec or mTLS tunnel where confidentiality is required. Compromised key holders
+are outside this network-attacker model. Record protection does not replace
+quorum admission, permission deadlines or host-level VIP cleanup.
 
 Recorded proofs support offline key guessing. Use a unique, high-entropy
 random cluster secret; the 32-byte minimum alone does not ensure entropy.
@@ -41,7 +43,7 @@ All integers are unsigned big-endian. A hello is exactly 110 bytes.
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 8 | ASCII `KAFDAUTH` |
-| 8 | 1 | Protocol version, 3 |
+| 8 | 1 | Protocol version, 4 |
 | 9 | 1 | Listener, 1 Raft/status or 2 submit |
 | 10 | 1 | Sender role, 1 initiator or 2 responder |
 | 11 | 1 | Capabilities: bit 0 failover V2, bit 1 config identity, bit 2 cancellation-safe RPC |
@@ -62,7 +64,7 @@ match the client's configured destination.
 For exact hello bytes C and S, proof(role) is the full 32-byte HMAC-SHA256:
 
 ```text
-HMAC(secret, b"keepafloatd-mutual-auth\0" || [3, role] || C || S)
+HMAC(secret, b"keepafloatd-mutual-auth\0" || [4, role] || C || S)
 ```
 
 The protocol order is:
@@ -79,7 +81,7 @@ listener binding prevents cross-protocol proof reuse. Every new connection
 requires new nonces, including reconnects and status probes. An old proof
 does not match a fresh transcript. There is no nonce cache: replay resistance
 depends on fresh independent 256-bit OS nonces and a strong key. This is
-handshake replay resistance only.
+handshake replay resistance. Records have their own counters and transcript binding.
 
 A single five-second deadline covers each handshake, including all partial
 reads and writes. Existing outbound/RPC deadlines may be shorter and still
@@ -95,8 +97,11 @@ deadline. Harness helpers only target explicitly authorized test peers.
 
 ## Tagged Raft and status frames
 
-After the version-3 handshake, each frame is a four-byte unsigned
-big-endian length followed by JSON. The JSON object has exactly one
+After the version-4 handshake, each record carries a four-byte big-endian
+payload length, an eight-byte big-endian sequence, the JSON payload and a
+32-byte HMAC-SHA256 tag. The [record design](record-protection-design.md) defines
+the exact authenticated bytes, counter exhaustion and cancellation rules.
+The Raft/status JSON object has exactly one
 operation key. Both the request and its response use the same key:
 
 | Operation key | Request payload | Response payload |
@@ -123,12 +128,12 @@ including 128-bit cluster epochs.
 
 Pre-Vote is mandatory in this version. Missing capability support does
 not synthesize a grant or enable a legacy election fallback. The submit
-listener uses the same version-3 authentication boundary. Shared-key
+listener uses the same version-4 authentication boundary. Shared-key
 possession alone does not grant permission for an admitted cluster write.
 
 Frame-size caps, memory reservations and whole-operation deadlines still
-apply. Tags identify the operation; they do not authenticate or encrypt
-the record and do not change the security boundary described above.
+apply to the complete protected record. Operation keys select the payload
+schema; the outer MAC authenticates its exact bytes before decoding.
 
 Admission uses MAC roles 10 and 11; admission management uses roles 12
 and 13. Release forwarding uses roles 14 and 15. Each record binds the
@@ -137,3 +142,13 @@ Admission and management also bind their outstanding request challenge.
 The lease deadline is measured from the challenge start, not receipt
 time. See [runtime admission](runtime-admission.md) for permission and
 restart semantics.
+
+## Connection ownership
+
+Only a completed mutual handshake creates a protected connection. It owns its
+stream and both sequence states. Production code cannot bypass it through raw
+I/O. A started read or write poisons the channel until full completion; timeout,
+cancellation, truncation, invalid MAC/sequence or resource denial prevents reuse.
+A reconnect always creates a fresh transcript and counters. Inbound allocation
+reservations include the 40-byte sequence/tag overhead and remain held through
+decode/dispatch. Existing payload caps and whole-operation deadlines remain.

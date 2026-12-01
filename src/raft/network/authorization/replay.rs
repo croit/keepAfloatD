@@ -278,7 +278,7 @@ impl ReplicationHistory {
                             ) && source
                                 .membership
                                 .membership()
-                                .learner_ids()
+                                .non_write_voter_ids()
                                 .any(|id| id == *consumer)
                                 && source
                                     .membership
@@ -334,7 +334,7 @@ impl ReplicationHistory {
                 .learner_applied
                 .as_ref()
                 .is_some_and(|ack| Self::committed(ack, committed))
-                && current.learner_ids().any(|id| id == plan.consumer)
+                && current.non_write_voter_ids().any(|id| id == plan.consumer)
             {
                 permitted.push(self.membership(
                     vec![plan.previous_voters.clone(), plan.next_voters.clone()],

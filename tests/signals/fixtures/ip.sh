@@ -15,6 +15,8 @@ case "$*" in
     printf '%s\n' '[{"type":"throw","dst":"192.0.2.101","protocol":245,"table":10245},{"type":"throw","dst":"192.0.2.201","protocol":246,"table":10246}]' ;;
   '-N -j -6 route show table all')
     printf '%s\n' '[{"type":"throw","dst":"2001:db8::101","protocol":245,"table":10245}]' ;;
+  '-4 -o addr show to 192.0.2.101' | \
+  '-6 -o addr show to 2001:db8::101') exit 0 ;;
   '-4 addr del 192.0.2.100/24 dev cleanup0' | \
   '-6 addr del 2001:db8::100/64 dev cleanup0' | \
   '-4 addr del 192.0.2.101/24 dev cleanup0' | \

@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::Config;
+use crate::listener::test_support::released_source;
 use crate::raft::admission::{Genesis, ReplicaId};
 use crate::raft::{FatalReason, KafRaft, KafStorageState, RaftControlTasks, RaftNetworkImpl};
 use futures::FutureExt;
@@ -10,6 +11,7 @@ use tokio::time::Instant;
 
 mod authentication;
 mod config_discovery;
+mod openraft_upgrade;
 mod renewal_progress;
 
 async fn isolated_restart(case: &str) -> bool {
@@ -98,7 +100,7 @@ impl Node {
 }
 
 async fn initial_nodes() -> Vec<Node> {
-    let mut cluster = ClusterFixture::bind(3).await;
+    let mut cluster = ClusterFixture::bind_for_restart(3).await;
     let mut nodes = Vec::new();
     for index in 0..3 {
         nodes.push(Node::start(cluster.config(index, &[]), cluster.take_raft(index)).await);
@@ -108,7 +110,7 @@ async fn initial_nodes() -> Vec<Node> {
 
 #[tokio::test(start_paused = true)]
 async fn healthy_majority_outlives_a_slow_election_without_restarting() {
-    let mut cluster = ClusterFixture::bind(3).await;
+    let mut cluster = ClusterFixture::bind_for_restart(3).await;
     let mut nodes = Vec::new();
     for index in 0..3 {
         let mut cfg = cluster.config(index, &[]);
@@ -391,7 +393,8 @@ async fn follower_restart_reuses_address_but_not_boot_and_preserves_genesis() {
         let old_boot = nodes[follower].replica();
         let cfg = nodes[follower].cfg.clone();
         nodes[follower].stop().await;
-        let replacement = Node::start(cfg.clone(), ListenerSource::Configured).await;
+        let listener = released_source(&cfg.raft_listen).await;
+        let replacement = Node::start(cfg.clone(), listener).await;
         let new_boot = replacement.replica();
         assert_eq!(new_boot.physical_id, old_boot.physical_id);
         assert_ne!(new_boot.boot_nonce, old_boot.boot_nonce);
@@ -445,7 +448,8 @@ async fn complete_restart_forms_a_new_genesis_without_persisted_state() {
         }
         nodes.clear();
         for cfg in configs {
-            nodes.push(Node::start(cfg, ListenerSource::Configured).await);
+            let listener = released_source(&cfg.raft_listen).await;
+            nodes.push(Node::start(cfg, listener).await);
         }
         let current = wait_stable(&mut nodes, None).await;
         assert_ne!(current, previous);
@@ -492,7 +496,7 @@ async fn clean_follower_restart_bootstraps_from_a_forced_snapshot_after_membersh
         crate::vip::RECONCILE_TICK,
     )
     .unwrap();
-    let mut cluster = ClusterFixture::bind(3).await;
+    let mut cluster = ClusterFixture::bind_for_restart(3).await;
     let mut nodes = Vec::new();
     for index in 0..3 {
         nodes.push(
@@ -598,9 +602,10 @@ async fn clean_follower_restart_bootstraps_from_a_forced_snapshot_after_membersh
                 phase("snapshot prefix purged");
             }
 
+            let listener = released_source(&cfg.raft_listen).await;
             let replacement = tokio::time::timeout(
                 budget,
-                Node::start_with_timing(cfg.clone(), ListenerSource::Configured, timing),
+                Node::start_with_timing(cfg.clone(), listener, timing),
             )
             .await
             .expect("fresh follower must start within its budget");

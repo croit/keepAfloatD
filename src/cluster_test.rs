@@ -346,7 +346,7 @@ async fn occupied_submit_listener_fails_the_composition_root() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        run(cfg, table, local, std::future::pending()),
+        run(cfg, table, local, std::future::pending::<()>()),
     )
     .await
     .expect("submit-listener failure did not stop the daemon");
@@ -932,5 +932,45 @@ async fn minimum_stale_window_does_not_flap_during_regular_probe_jitter() {
     assert!(
         !flapped,
         "regular successful probe renewal flapped a healthy VIP"
+    );
+}
+
+#[test]
+fn runtime_replacement_does_not_discard_a_late_fatal_guard() {
+    use crate::{FatalReason, finish_runtime_run};
+    for fatal in [FatalReason::StaleSurvivor, FatalReason::ConfigMismatch] {
+        assert_eq!(
+            finish_runtime_run(StopReason::Complete(None), Vec::new(), Some(fatal)).unwrap(),
+            Some(fatal)
+        );
+    }
+    assert_eq!(
+        finish_runtime_run(StopReason::Complete(None), Vec::new(), None).unwrap(),
+        None
+    );
+    assert_eq!(
+        finish_runtime_run(
+            StopReason::Complete(Some(FatalReason::StaleSurvivor)),
+            Vec::new(),
+            Some(FatalReason::ConfigMismatch)
+        )
+        .unwrap(),
+        Some(FatalReason::StaleSurvivor)
+    );
+    assert!(
+        finish_runtime_run(
+            StopReason::Failed(anyhow::anyhow!("task failed")),
+            Vec::new(),
+            Some(FatalReason::ConfigMismatch)
+        )
+        .is_err()
+    );
+    assert!(
+        finish_runtime_run(
+            StopReason::Complete(None),
+            vec!["cleanup failed".into()],
+            Some(FatalReason::ConfigMismatch)
+        )
+        .is_err()
     );
 }

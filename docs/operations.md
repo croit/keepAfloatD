@@ -50,7 +50,7 @@ or cancelled publication never renews the local health proof.
 Followers use Pre-Vote before starting an election. An isolated follower
 cannot advance its term without contacting a willing majority, reducing
 disruption when it returns. Each attempt authenticates and sends an
-explicitly tagged, read-only request. Protocol version 3 requires
+explicitly tagged, read-only request. Protocol version 4 requires
 Pre-Vote support; it never grants a vote just because a peer reports
 missing support. Old protocol versions and failed exchanges never count
 as grants. Genuine leader loss still causes election and VIP withdrawal
@@ -285,28 +285,24 @@ and kernel absence before teardown.
 ### Unacknowledged takeover allowance
 
 Without a committed release acknowledgement, a replacement waits for the
-previous holder's probes to become stale and for the activation round.
-It also starts a local timer when it observes that stale assignment.
-That timer reserves one full health-proof lifetime, a 250 ms reconcile
-tick, and 12 seconds for every configured VIP. It uses the configured
-inventory, not just the addresses assigned to the replacement.
-
-The 12-second component is the same conservative address-and-marker
-cleanup allowance described above, including verification, child cleanup
-and all permitted retries. Compared with counting only two raw command
-timeouts, this adds 11.5 seconds per configured VIP to the local timer.
-For three configured VIPs, the cleanup component is 36 seconds.
+previous holder's probes to become stale and for the activation round. It then
+uses a local timer of `ceil(1.25 * (H + 4.75s))` (millisecond precision), where H is the health-proof lifetime.
+The factor 1.25 covers the supported ratio between independent monotonic clocks.
+The 4.75-second tail covers the finite address lifetime and its bounded writer,
+including kernel expiry processing; see the [derivation](vip-expiry-design.md).
+For H=11s, this timer is 19.688s for 1, 2 or 10 configured VIPs.
 
 A matching release acknowledgement bypasses this additional timer.
-An already activated generation and a first assignment in a fresh
-cluster retain their existing shortcuts. A new observed probe from the
-previous holder resets an unacknowledged takeover's timer.
+An already activated generation and a first assignment in a fresh cluster
+retain their existing shortcuts; every new runtime still passes its admission
+activation fence. A new observed probe from the previous holder resets an
+unacknowledged takeover's timer.
 
-This is a reservation for one cleanup pass, not a guarantee that failed
-kernel operations eventually succeed or that suspended processes run.
-Persistent cleanup errors remain errors and never authorize a release
-acknowledgement. Do not treat this local timer as an end-to-end failover
-deadline: probe progress, elections and scheduling also affect recovery.
+The finite lifetime also expires addresses for stopped/dead owner processes,
+provided the kernel continues to meet the documented bounds. It does not fence
+a suspended kernel. Persistent cleanup errors never authorize a release
+acknowledgement. This local timer is not an end-to-end failover deadline:
+probe progress, elections, admission and scheduling also affect recovery.
 
 ### IPv4 secondary-address promotion
 
@@ -359,14 +355,14 @@ VIP transition messages are not subject to this network-warning limit.
 ## Changing the VIP list or config
 
 The effective cluster-wide settings must agree on every node: `peers`,
-resolved `vips`, `health.interval_ms`, the missed-probe threshold
+VIP addresses/prefixes, `health.interval_ms`, the missed-probe threshold
 derived from `health.stale_secs`, `failover_delay_secs`, `failback`,
 `cluster_secret`, `max_frame_bytes`, and Raft timing.
 `failback_delay_secs` must also agree when `failback: true`; nopreempt
 ignores it.
 
-Changing the VIP list, a VIP's prefix or effective interface, or another
-effective cluster-wide setting requires a coordinated stop and restart.
+Changing the VIP list, a VIP's prefix or another effective cluster-wide
+setting requires a coordinated stop and restart.
 Plan a maintenance window with an interruption of VIP service. Do not
 apply these changes through rolling restarts, `SIGHUP` or `SIGQUIT`.
 
@@ -403,17 +399,190 @@ To roll back, repeat the coordinated stop. Verify that VIPs from both
 the old and new lists are absent before restoring each node's saved
 config and starting the daemons. Do not roll back one node at a time.
 
-`node_id`, local listen addresses, health command/timeout, submit
-timeout, `address_protocol`, secret-file path, dry-run mode, and notify
-hook may differ per host. Node IDs and listen addresses must still match
-the shared peer roster, and secret files must resolve to the same value.
-The effective VIP interface name must match on every node; it is part of
-the fingerprint, not a per-host override. `eth0.100` and `eth0` plus
-`vlan: 100` resolve identically, but `ens3.100` is a different identity.
-Keep each instance's address protocol stable across restarts and follow
-the README's marker-rotation procedure before changing it. Changes
-confined to node-local settings may use rolling maintenance below if
-the effective cluster-wide settings remain unchanged.
+`node_id`, local listen addresses, VIP interface/VLAN mapping, health
+command/timeout, submit timeout, `address_protocol`, secret-file path,
+dry-run mode and notify hook may differ per host. Node IDs and listen
+addresses must still match the shared peer roster, and secret files
+must resolve to the same value. Devices must reach the intended client
+network; fingerprints cannot verify that connectivity.
+
+Before changing a node's VIP interface, stop it with its old config
+and verify its VIPs are absent from the old devices. Then update the
+local mapping and restart. Keep each instance's address protocol stable
+across restarts and follow the README's marker-rotation procedure before
+changing it. Local-only changes may use rolling maintenance below when
+the shared policy remains unchanged and the remaining majority is ready.
+
+## Applying local configuration updates
+
+A running daemon polls its original YAML path once per second. It validates
+complete snapshots and requires two consecutive snapshots with identical file
+content and effective settings before accepting a local update. Formatting,
+equivalent VLAN spelling, ignored nopreempt delays and repeated identical
+writes do not replace the runtime. Relative secret files are resolved again
+on every observation, even when the YAML itself has not changed.
+
+Accepted changes include local interfaces/VLAN devices, health commands and
+timeouts, notify hooks, submit timeouts and valid local listen bindings. The process stops reconciliation and health publication,
+releases the old runtime's tracked VIPs using its original config, completes
+the bounded handoff and shuts down its listeners and Raft tasks. Only
+successful teardown permits a new runtime with the validated snapshot.
+Cleanup failure exits unsuccessfully rather than starting a replacement.
+
+The process PID stays the same. Before cleanup it withdraws admitted status,
+reports awaiting admission and prevents late readiness from the old runtime.
+If withdrawal cannot be reported, cleanup still runs but replacement is refused.
+Internal replacement does not send
+systemd's process-level STOPPING notification. The new runtime uses a fresh
+boot identity and the existing restart-quarantine, admission and VIP
+activation fences; configuration acceptance does not mean VIP service is
+already restored. StatusText retains its existing awaiting admission/admitted
+contract. Monitor the configuration state in the journal and admission/VIP
+recovery separately.
+
+This works with an existing unit without ExecReload. The daemon notices
+config-file changes independently; no management command, new YAML field or
+persistent Raft state is required. SIGHUP/SIGQUIT still exit with status 1
+for an OS-supervised process restart.
+
+Shared VIP addresses/prefixes, peer roster/endpoints and placement/timing
+policy changes are rejected while the old runtime continues. Secret
+rotation, node-ID changes, address-protocol changes and dry-run mode changes require the
+documented coordinated stop or verified manual maintenance. Updating all
+files together does not authorize an automatic shared-policy transition.
+Use the coordinated-stop procedure for those changes.
+
+Invalid, partial, unreadable, non-regular or oversized input does not replace
+the active config. Corrected input is retried automatically. Live snapshots
+are limited to 4 MiB; reads have a two-second observation budget and reuse
+one outstanding read task on a slow filesystem. After ordered daemon teardown,
+process shutdown waits at most two seconds for remaining read-only filesystem
+work. A blocked read cannot postpone process exit indefinitely; this budget
+does not shorten VIP cleanup or Raft shutdown. Logs report applied,
+pending and rejected states with reasons, without logging YAML or secret
+contents. Permission warnings are issued during initial loading; keep all
+replacement config and secret files private.
+
+Prefer atomic complete-file replacement. Two stable reads reject ordinary
+partial writes, but cannot infer a writer's intent: a valid intermediate
+document left stable for an interval can be accepted as a revision.
+Likewise, changing many members at once can remove the majority while
+their new runtimes wait for admission. Use rolling local updates and wait
+for admission and healthy VIP placement before updating the next member.
+
+## OpenRaft 0.10.0 upgrade
+
+The stable OpenRaft update uses wire protocol v4. The accompanying clock-margin
+change uses configuration fingerprint v5. It introduces no required YAML fields, CLI options, service-unit
+changes or persistent state. Application integration can select the new daemon
+version using the same configuration and service contract.
+
+This is not a qualification of mixed alpha/stable clusters. Install one daemon
+version throughout each group using the full-stop, verified-cleanup procedure
+below; apply the same procedure for rollback. The append response format remains
+compatible, but the library's leadership-transfer payload changed. Old boolean
+transfer flags are decoded as ordinary elections and never confer transfer
+authority. Offline members must be updated before they rejoin.
+
+The dependency update itself does not change timing. The accompanying 5/4
+clock-margin policy shortens admission and VIP waits under a narrower host-clock
+assumption. Earlier performance measurements do not qualify these new timings.
+
+## Fingerprint version 5 clock margin
+
+Fingerprint v5 narrows the supported maximum ratio between participating monotonic
+clock rates from 2:1 to 1.25:1 (#58). It preserves predecessor release/freshness,
+activation-round, finite-expiry, health and majority gates. It shortens their
+clock margins, not the YAML health settings or the local kernel expiry tail.
+Hosts exceeding that ratio, paused clocks and unbounded kernel delays are outside
+the safety claim. A short benchmark does not establish this host prerequisite.
+
+With three members, health interval/timeout/stale = 2000ms/5000ms/6s and Raft
+400ms/800ms/250ms, the additional stale takeover wait is 14.688s (previously
+23.5s), and quarantine plus initial activation totals 67.727s (previously
+157.4s). Detection and network/scheduling delays are additional; these are not
+end-to-end failover measurements.
+
+Upgrade and rollback require a full group stop, verified absence of every managed
+VIP/marker, and one uniform binary version on every member, including offline
+members. Prevent automatic restarts during the transition. Existing YAML,
+application integration, service units and CLI remain valid. Wire protocol stays
+v4; fingerprints 1-4 are rejected before Raft participation. Never mix long-lived
+old grants with the shorter restart policy. Follow the v4 cleanup and host/kernel
+requirements below, then verify admission, unique VIP placement and client traffic.
+
+## Fingerprint version 4 upgrade
+
+Fingerprint v4 requires finite IPv4/IPv6 address lifetimes and a kernel-enforced
+deadline for pending writers. Earlier owners use permanent addresses, so they
+cannot safely share the shorter takeover/activation policy. Wire protocol remains
+v4; configuration fingerprint and wire protocol are independent version numbers.
+
+1. Stop the whole group and disable automatic restarts during maintenance.
+2. Verify absence of every managed VIP and ownership marker on every member.
+   Isolate offline members until their addresses are cleared and their binaries updated.
+3. Install the same new binary on all members. Existing YAML, configuration paths,
+   CLI, notifications and service units remain valid; no new required fields exist.
+4. Start the group. Wait for admission, activation, unique placement and successful
+   client traffic; service-active and admission-ready are not VIP-ready.
+
+Rollback requires the same full stop, verified cleanup and uniform older binaries.
+Never let a member with the previous policy rejoin the upgraded group. There is
+no automatic downgrade or rolling compatibility with v1-v3 fingerprints.
+Upgrading from v2610.2 also crosses the wire-v3 to wire-v4 boundary described below.
+
+Use the ordinary Linux system ip executable without setuid/setgid bits or file
+capabilities; privileges come from the service's existing ambient capabilities.
+Do not replace it with a forking wrapper. The host must meet the
+[expiry and clock requirements](vip-expiry-design.md#failure-model-and-limits).
+No WatchdogSec change is required. If a writer cannot finish within its fixed
+deadline, the kernel timer kills the daemon and parent-bound writer with SIGKILL.
+A restart-capable supervisor performs the existing cleanup/rejoin flow; without
+one, the daemon stays stopped while its finite VIP lifetimes expire.
+A suspended kernel/VM must remain externally
+fenced until expired local state is processed; a process-only SIGSTOP is covered
+while its kernel continues to meet those requirements.
+
+## Fingerprint version 3 upgrade
+
+Fingerprint version 3 identifies the bounded four-VIP cleanup policy. Versions 1 and 2
+are incompatible: their serial cleanup cannot be covered by the shorter activation and
+takeover fences. The authenticated wire handshake remains protocol version 4; matching
+wire versions alone do not establish matching cleanup policy.
+
+1. Stop every instance and disable automatic restarts for the maintenance window.
+2. Verify that all managed VIP addresses and ownership markers are absent, including
+   on isolated or offline members before allowing those members to rejoin.
+3. Install the same fingerprint-v3 binary on every member. Keep the existing YAML,
+   config path, service name and status contract.
+4. Start the group, wait for admission and the separate activation fence, then verify
+   unique ownership, expected placement and real client access.
+
+This is a coordinated upgrade with a VIP interruption. Do not roll one v3 member into a
+v1/v2 group or shorten policy while an older member can still serve or issue grants.
+
+For rollback, stop all v3 members and their restart mechanisms, verify complete address
+and marker cleanup, restore uniform older binaries on every member, then start and check
+the group. Fingerprint-v2 binaries retain local interface mappings. A rollback to v1 also
+requires the matching-interface configuration described below. Rolling back one voter is
+not supported. Do not bypass a mismatch with a hidden mode or a different health command.
+
+## Fingerprint version 2 upgrade
+
+Fingerprint version 2 identifies VIPs by address and prefix while leaving
+interface/VLAN device mappings local. Version 1 and version 2 identities
+are incompatible. Do not use rolling restarts or bypass mismatch checks.
+
+Follow the coordinated-stop procedure above: save each node's config,
+stop every old daemon and automatic restart path, and verify all VIPs
+are absent from every node before installing and starting the new binaries.
+Include offline members; keep them stopped until upgraded or independently
+fenced. Every member must run the same fingerprint policy and shared config.
+The YAML format, CLI and systemd admission status remain unchanged.
+
+Rollback also requires a full stop and verified cleanup before restoring
+the saved binaries and configs. Restore the matching interface names
+required by version 1 before allowing those binaries to form a cluster.
 
 ## Coordinated upgrade for retained-holder fencing
 
@@ -444,7 +613,7 @@ identity. See [Upgrading ownerless-gap fencing](../README.md#upgrading-ownerless
 
 Use the following procedure only for compatible binary versions with
 unchanged effective cluster-wide settings. It does not apply to the
-retained-holder upgrade, protocol version 3 upgrade or the VIP/config
+retained-holder upgrade, protocol version 4 upgrade or the VIP/config
 changes described above. For compatible maintenance, work on one node
 at a time so the cluster keeps quorum:
 
@@ -466,10 +635,10 @@ interrupts VIP service instead of running incompatible versions together.
 
 The compatibility safeguards below do not make the retained-holder upgrade safe to roll.
 
-## Protocol version 3 upgrade
+## Protocol version 4 upgrade
 
-Protocol version 3 adds exact boot identities and runtime admission to
-tagged Raft requests and responses. Both listeners reject earlier
+Protocol version 4 adds authenticated sequencing to every request and response,
+retaining exact boot identities and runtime admission. Both listeners reject earlier
 binaries. Stop every member, verify every managed VIP is released, install the same
 new version on every member (including offline members), then start and verify the
 cluster. This requires a service interruption. Do not roll this upgrade or run a
@@ -478,10 +647,16 @@ back to earlier versions or the plaintext format. Existing internal
 snapshot/semantic compatibility code does not change this upgrade
 contract.
 
+Rollback to version 3 and shared-secret rotation require the same coordinated
+stop and verified VIP/ownership-marker cleanup. Never allow an offline member
+with the previous binary or secret to restart into the group. There is no
+online key-ring or mixed-version grace period. Configuration fingerprint
+version 4 now identifies the finite-address expiry policy; it is separate from wire version 4.
+
 A new process waits through a restart quarantine before participating
 in Raft. Local VIP activation has an additional, separate safety delay
 after admission. The delay depends on the probe freshness lifetime and
-configured VIP cleanup budget. See [runtime admission](runtime-admission.md)
+kernel effect-expiry bound. See [runtime admission](runtime-admission.md)
 for the timing assumptions, example durations and fencing limitations.
 
 Current binaries exchange a non-secret fingerprint of the effective
@@ -526,14 +701,12 @@ authentication, separately from the non-secret fingerprint.
   travels on the wire. Nonces, endpoint IDs, listener, roles, version, epoch and
   capability flags are authenticated. Captured proofs still permit offline
   guessing of weak secrets.
-- All RPCs remain plaintext. Admission, management and release records
-  have connection-bound MACs; admission and management also bind their
-  outstanding request challenge. Ordinary Raft and status records lack
-  record integrity and sequence-number replay defense. An active
-  intermediary can relay the handshake and alter those ordinary records.
-  Shared-key possession is not an exclusive per-node credential. Protect
-  untrusted paths with an authenticated encrypted VPN/IPsec/mTLS tunnel.
-  See [authentication.md](authentication.md).
+- All RPCs remain plaintext. Every request and response has a connection-bound
+  MAC and sequence counter. Invalid records fail before decode or dispatch.
+  Admission, management and release retain their separate authorization MACs
+  and permission deadlines. Shared-key possession is not an exclusive per-node
+  credential. Use an authenticated encrypted VPN/IPsec/mTLS tunnel where
+  confidentiality matters. See [authentication.md](authentication.md).
 
 Before upgrading, check existing secrets and VIP bindings against the
 current validation rules. Older binaries accepted short secrets and
@@ -619,6 +792,46 @@ With `failback: false` (nopreempt), a recovered node does not take VIPs from hea
 remains eligible when a holder fails and an orphan needs placement. Use `failback: true` with
 `failback_delay_secs` if recovered capacity should also trigger proactive even rebalancing. A node
 whose first probe fails during startup may enter the pool after its first successful probe.
+
+**A VIP command exceeds its deadline.**
+Retain the command's complete error, including `pid`, `wait_ms`, `reap_ms`,
+`exit_code` and `signal`. Timeout errors also include
+`before_kill={state=... wchan=... stack=[...]}`. If the child does not finish
+within the 500 ms reap allowance, `after_reap={...}` adds a second snapshot.
+Unreadable files and unavailable collectors are reported explicitly. Each
+snapshot has a separate 50 ms wait budget; the first can delay SIGKILL by that
+amount, and the second follows an expired reap wait. These diagnostic waits
+are outside the command and reap budgets. At most four unfinished readers
+can remain outstanding per daemon. A post-kill zombie or empty stack does
+not explain why the command missed its original deadline.
+
+For a controlled reproduction, the read-only helper
+`tests/e2e/scripts/command-observer.py --kernel-stacks --duration 1700`
+captures a stack once for each observed `ip` child lasting at least 150 ms.
+Run it in the daemon's PID namespace with permission to read procfs kernel
+stacks, under an external execution limit, and retain its output privately.
+Before fault injection, verify that the observer can read a nonempty stack from
+a known sleeping process in that namespace. Root identity or a configured
+capability alone does not prove access. Keep any additional diagnostic
+capabilities confined to the disposable observer, separate from the daemon.
+Check the `start`, `ready`, heartbeat and `final` records, including sampling
+gaps, throughout the scenario. The helper checks PID/start-time identity
+before and after reading. A missed child, unavailable stack or clean run
+cannot establish the cause of an earlier timeout. Keep startup admission
+warnings separate from command failures when evaluating a run (#36).
+
+Request stop on every test daemon, then wait for every supervisor to confirm
+that its daemon and cleanup helper have finished before deleting any test
+container or network. Keep observers running until those confirmations arrive.
+Check the final journals after all test containers have exited;
+teardown can produce a command timeout after the last successful client probe.
+A run with such a timeout must fail even if all earlier failover checks passed.
+
+Syscall tracing can itself cause a deadline miss. In a controlled experiment,
+`strace` held a timed-out child in `ptrace_stop` before the planned fault was
+injected. Correlate the error PID with the observer's state, wait channel and
+stack, and distinguish tracing interference from an untraced incident. A
+failure seen only under tracing does not establish the earlier failure's cause.
 
 **The health check flaps.**
 Make sure the health command normally finishes well before `health.timeout_ms`

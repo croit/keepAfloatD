@@ -137,7 +137,7 @@ async fn command_characterization_discovers_before_addresses_before_markers() {
             "-N -j addr show",
         ]
     );
-    assert_eq!(commands.len(), 9);
+    assert_eq!(commands.len(), 11);
     assert!(
         commands[3..7]
             .iter()
@@ -146,7 +146,9 @@ async fn command_characterization_discovers_before_addresses_before_markers() {
     assert_eq!(
         &commands[7..],
         [
+            "-4 -o addr show to 192.0.2.101",
             "-4 route del table 10245 throw 192.0.2.101/32 proto 245",
+            "-6 -o addr show to 2001:db8::101",
             "-6 route del table 10245 throw 2001:db8::101/128 proto 245",
         ]
     );

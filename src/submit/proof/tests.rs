@@ -156,6 +156,7 @@ impl Fixture {
             leader_commit: None,
         })
         .await
+        .unwrap()
         .unwrap();
         Self {
             cfg,
@@ -178,16 +179,20 @@ impl Fixture {
         super::super::submit_request(&self.cfg, &self.raft, self.request()).await
     }
 
-    async fn accept(&self) -> (TcpStream, [u8; 32]) {
-        let (mut socket, _) = self.listener.accept().await.unwrap();
-        let auth = crate::auth::server_bound(
-            &mut socket,
+    async fn accept(&self) -> (crate::auth::Connection<TcpStream>, [u8; 32]) {
+        let (socket, _) = self.listener.accept().await.unwrap();
+        let mut socket = crate::auth::accept(
+            socket,
             crate::auth::Peer::for_replica(test_replica(2), None, true),
             self.cfg.cluster_secret.as_deref(),
             crate::auth::Listener::Submit,
         )
         .await
         .unwrap();
+        let auth = crate::auth::AuthenticatedPeer {
+            peer: socket.peer,
+            binding: socket.binding,
+        };
         let bytes = read_framed_bounded(&mut socket, SUBMIT_FRAME_MAX_BYTES)
             .await
             .unwrap();
@@ -258,9 +263,9 @@ fn accepted() -> SubmitResponse {
 async fn legacy_server_is_rejected_without_an_unhealthy_fallback() {
     let fixture = Fixture::new(Duration::from_secs(60)).await;
     let server = async {
-        let (mut socket, _) = fixture.listener.accept().await.unwrap();
-        crate::auth::server(
-            &mut socket,
+        let (socket, _) = fixture.listener.accept().await.unwrap();
+        let mut socket = crate::auth::accept(
+            socket,
             crate::auth::Peer::new(2, None, true),
             fixture.cfg.cluster_secret.as_deref(),
             crate::auth::Listener::Submit,

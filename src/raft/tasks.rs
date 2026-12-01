@@ -182,21 +182,23 @@ mod tests {
         assert!(error.to_string().contains("panicked task join"));
 
         let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let blocked = tokio::spawn(async move {
             started_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(50));
+            release_rx.recv().unwrap();
             Ok(())
         });
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let error = stop_supervised_tasks(
+        let result = stop_supervised_tasks(
             vec![SupervisedTask {
                 name: "blocked task",
                 handle: blocked,
             }],
             Duration::from_millis(1),
         )
-        .await
-        .unwrap_err();
+        .await;
+        release_tx.send(()).unwrap();
+        let error = result.unwrap_err();
         assert!(error.to_string().contains("blocked task did not stop"));
     }
 }

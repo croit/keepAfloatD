@@ -36,7 +36,11 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
-    pub(super) fn resolve_secret(&mut self, config_path: &Path) -> anyhow::Result<()> {
+    pub(super) fn resolve_secret(
+        &mut self,
+        config_path: &Path,
+        report_permissions: bool,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.cluster_secret.is_none() || self.cluster_secret_file.is_none(),
             "configure exactly one of cluster_secret and cluster_secret_file"
@@ -47,8 +51,9 @@ impl Config {
                 "cluster_secret_file must not be empty"
             );
             let path = config_path.parent().unwrap_or(Path::new(".")).join(path);
-            self.cluster_secret = Some(read_secret(&path).context("read cluster_secret_file")?);
-        } else if self.cluster_secret.is_some() {
+            self.cluster_secret =
+                Some(read_secret(&path, report_permissions).context("read cluster_secret_file")?);
+        } else if report_permissions && self.cluster_secret.is_some() {
             let metadata = std::fs::metadata(config_path).context("inspect config permissions")?;
             warn_permissions(&metadata, config_path, "configuration");
         }
@@ -87,7 +92,7 @@ impl Config {
     }
 }
 
-fn read_secret(path: &Path) -> anyhow::Result<String> {
+fn read_secret(path: &Path, report_permissions: bool) -> anyhow::Result<String> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -101,7 +106,9 @@ fn read_secret(path: &Path) -> anyhow::Result<String> {
         metadata.is_file(),
         "cluster_secret_file must be a regular file"
     );
-    warn_permissions(&metadata, path, "secret");
+    if report_permissions {
+        warn_permissions(&metadata, path, "secret");
+    }
     let mut bytes = Vec::new();
     file.take((MAX_SECRET_BYTES + 3) as u64)
         .read_to_end(&mut bytes)

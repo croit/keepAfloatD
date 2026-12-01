@@ -68,7 +68,13 @@ impl LocalVip {
             }
         }
         for ip in discovered.marker_routes {
-            crate::stop_budget::checkpoint(DELETE_BUDGET);
+            crate::stop_budget::checkpoint(IP_OUTPUT_BUDGET.saturating_add(DELETE_BUDGET));
+            self.ownership_marker
+                .verify_address_absent(ip, if ip.is_ipv4() { 32 } else { 128 })
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("startup_cleanup: verify removal of {ip}: {error}")
+                })?;
             self.ownership_marker.delete(ip).await.map_err(|error| {
                 anyhow::anyhow!("startup_cleanup: remove ownership marker for {ip}: {error}")
             })?;
@@ -80,3 +86,7 @@ impl LocalVip {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "startup_tests.rs"]
+mod tests;

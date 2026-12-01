@@ -1,7 +1,7 @@
 use super::*;
 
 async fn nodes_with_wrong_keys(first_wrong: usize) -> Vec<Node> {
-    let mut cluster = ClusterFixture::bind(3).await;
+    let mut cluster = ClusterFixture::bind_for_restart(3).await;
     let mut nodes = Vec::new();
     for index in 0..3 {
         let mut cfg = cluster.config(index, &[]);
@@ -79,7 +79,7 @@ async fn mismatched_keys_cannot_manufacture_a_physical_majority() {
 
 #[tokio::test(start_paused = true)]
 async fn wrong_key_peer_never_binds_while_majority_serves_and_cleans_up() {
-    let mut cluster = ClusterFixture::bind(3).await;
+    let mut cluster = ClusterFixture::bind_for_restart(3).await;
     let vip = VipConfig {
         address: VipAddr::host("192.0.2.19".parse().unwrap()),
         interface: "lo".into(),

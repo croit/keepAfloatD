@@ -15,6 +15,13 @@ harness (contributors), [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
 
 ## Build
 
+Consensus uses exactly OpenRaft **0.10.0**. The store remains in memory;
+restarts still require a fresh boot identity and majority admission.
+The stable-library upgrade does not change application YAML, CLI or systemd
+contracts. Follow the [OpenRaft upgrade procedure](docs/operations.md#openraft-0100-upgrade);
+matching protocol versions alone do not establish rolling-upgrade compatibility.
+
+
 ```bash
 cargo build --release
 ```
@@ -261,6 +268,10 @@ preempt. Failures committed after activation use ownership-aware V2 tracking.
   exhausted cleanup is returned as a daemon error after every tracked VIP has been attempted. The
   sample `systemd` unit uses `KillMode=mixed`, so graceful SIGTERM reaches the daemon but not the
   teardown-time `ip addr del` children; remaining children are still killed at the stop timeout.
+- Stable node-local YAML changes automatically replace the runtime inside the same process,
+  after successful old-VIP cleanup. The existing unit needs no reload hook. Shared policy,
+  secret, node-ID, dry-run and address-marker changes remain rejected until maintenance; a fresh runtime
+  still waits for admission. See [configuration updates](docs/operations.md#applying-local-configuration-updates).
 - `SIGHUP` and `SIGQUIT` run the same cleanup, then exit with status 1 so the packaged
   `Restart=on-failure` policy restarts the daemon. Configuration is read by the new
   process, not reloaded in place. `SIGQUIT` is handled without a core dump.
@@ -518,15 +529,25 @@ including the lowest-id node, subject to the
 
 The shipped three-node examples use a 2-second probe interval, a
 10-second stale window and two VIPs. Their health-proof lifetime remains
-11 seconds; the separate admission lifetime is 26.65 seconds, budgeting
+11 seconds; the separate admission lifetime is 23.969 seconds, budgeting
 one ordinary election and bounded renewal work. Their safety waits total
-at least 208.4 seconds: 106.6 seconds of restart quarantine, then
-101.8 seconds of VIP activation delay after admission. Election,
+at least 73.352 seconds: 37.453 seconds of restart quarantine, then
+35.899 seconds of VIP activation delay after admission. Election,
 catch-up, health and network delays add to startup time. This is not a
 recovery guarantee under repeated split votes or unbounded delays.
 The `runtime admission timing` log reports
 `startup_safety_wait_ms`; it is a lower bound, not a readiness signal.
 See [runtime admission timing](docs/runtime-admission.md#separate-restart-and-vip-timers).
+Every bind and reassert carries a finite kernel lifetime capped by its accepted
+health proof. A Linux kernel timer bounds a pending writer even if the daemon is
+stopped. This works with the existing service unit and YAML. It assumes a running
+kernel, a maximum 1.25:1 clock-rate ratio, at most one second for writer termination
+and any pending address write, and at most two seconds of address-expiry delay.
+A suspended kernel or VM requires external fencing before network access resumes.
+See the [expiry contract](docs/vip-expiry-design.md) for the precise boundary.
+These safeguards reduce recovery waits; the diskless admission delays still differ
+substantially from keepalived's default three-to-four-second master detection.
+
 The packaged systemd unit uses `Type=simple`, so an `active` service does
 not prove formation or VIP readiness. Check formation, health and unique
 VIP ownership separately when running without dry-run.
@@ -578,22 +599,31 @@ Keep secret-bearing files root-owned and mode `0600`. The daemon warns
 about group/other access on Unix and redacts the secret in config Debug
 output. Length validation does not measure entropy or encrypt transport.
 
-All nodes must use the **same effective** `peers`, `vips`, `health.interval_ms`, missed-probe
-staleness threshold, `failover_delay_secs`, `failback`, `cluster_secret`, `max_frame_bytes` and Raft
-timing. `failback_delay_secs` must also match when `failback: true`; nopreempt ignores and
-canonicalizes it when `failback: false`. keepAfloatD hashes every behavior-relevant, non-secret
-cluster-wide value into a canonical, versioned fingerprint. Peer ordering, VIP ordering, VLAN
-interface spelling, IPv4-mapped peer endpoints, and `stale_secs` values that produce the same whole
-missed-probe threshold are normalized; `cluster_secret` remains outside the hash and authenticates the handshake through HMAC. Node-local values
-(`node_id`, listen addresses, health command/timeout, `submit_timeout_ms`, `address_protocol`,
-`dry_run`, and `notify`)
-are excluded.
+All nodes must use the **same effective** `peers`, VIP addresses and prefixes,
+`health.interval_ms`, missed-probe staleness threshold, `failover_delay_secs`, `failback`,
+`cluster_secret`, `max_frame_bytes` and Raft timing. `failback_delay_secs` must also match
+when `failback: true`; nopreempt ignores and canonicalizes it when `failback: false`.
+keepAfloatD hashes the non-secret cluster-wide values into a canonical, versioned
+fingerprint. Peer ordering, VIP ordering, IPv4-mapped peer endpoints and `stale_secs`
+values that produce the same whole missed-probe threshold are normalized.
+`cluster_secret` stays outside the hash and authenticates the handshake through HMAC.
+Node-local values (`node_id`, listen addresses, VIP interface/VLAN mapping, health
+command/timeout, `submit_timeout_ms`, `address_protocol`, `dry_run` and `notify`) are excluded.
 
-Effective VIP interface names must match on every member; they are not
-node-local overrides. For example, `eth0.100` and `eth0` plus `vlan: 100`
-are equivalent, but `eth0.100` and `ens3.100` are different identities.
-Provision the matching device names before startup. The path used for
-`cluster_secret_file` may differ, provided the resolved secret is identical.
+VIP interfaces may differ between members: `eno1.100`, `ens3.100` and `bond0` can
+serve the same VIP on different hosts. Each member retains its own effective device
+mapping. Operators must connect those devices to the intended client network and
+provision them before startup; matching fingerprints do not verify network connectivity.
+`eth0.100` and `eth0` plus `vlan: 100` still select the same local device.
+The `cluster_secret_file` path may differ if its resolved secret is identical.
+
+Fingerprint version 5 preserves node-local interface mappings, finite kernel VIP
+lifetimes and independently enforced writer deadlines. It narrows the supported
+monotonic clock-rate ratio from 2:1 to 1.25:1, shortening the existing waits without
+removing release or expiry gates. Versions 1-4 are rejected because their grants
+and effects use different lifetime bounds. Upgrade every member
+together after a full stop and verified VIP cleanup, including offline members;
+see [upgrade and rollback](docs/operations.md#fingerprint-version-5-clock-margin).
 
 A concrete fingerprint mismatch is rejected during a status preflight before any Raft RPC reaches
 OpenRaft. A node that repeatedly sees one exact foreign fingerprint on a majority stops
@@ -610,7 +640,7 @@ readable for state-machine compatibility, not as a mixed-version upgrade
 path or a substitute for runtime admission. Every connection, including
 cached-identity reconnects, must complete a fresh mutual handshake.
 Earlier wire protocols require coordinated replacement, not a rolling
-upgrade; see the [protocol version 3 upgrade](docs/operations.md#protocol-version-3-upgrade).
+upgrade; see the [protocol version 4 upgrade](docs/operations.md#protocol-version-4-upgrade).
 
 ## Health checks
 
@@ -675,14 +705,14 @@ health:
 This daemon has two TCP attack surfaces (Raft RPC and the leader submit listener). v1 hardens them
 as follows:
 
-Protocol version 3 requires exact boot identities and runtime admission
-in addition to explicit operation tags. Upgrading from versions 1 or 2 or the older
+Protocol version 4 authenticates and sequences every record, retaining exact
+boot identities and runtime admission. Upgrading from versions 1, 2 or 3 or the older
 plaintext-secret protocol requires a coordinated full-cluster stop.
 Verify that every old daemon has stopped and every managed VIP is
 released, install the same new version on all members including offline
 members, then restart and verify unique VIP ownership. This interrupts
 VIP service. There is no mixed-version mode or authentication fallback.
-See the [upgrade procedure](docs/operations.md#protocol-version-3-upgrade).
+See the [upgrade procedure](docs/operations.md#protocol-version-4-upgrade).
 
 - **Bind addresses:** bind only to the concrete peer-reachable address advertised for this node in
   `peers`; wildcard binds like `0.0.0.0` do not pass config validation.
@@ -691,11 +721,10 @@ See the [upgrade procedure](docs/operations.md#protocol-version-3-upgrade).
   endpoint transmits the secret. Both prove possession before RPC dispatch.
   Package installs keep secret-bearing configs root-owned and mode `0600`.
   Captured proofs permit offline guessing of weak keys; use a random secret.
-  This is not encryption. Admission, management and release records have
-  connection-bound integrity checks, but ordinary Raft and status records
-  do not. An active intermediary can relay authentication and alter those records.
-  Use an authenticated encrypted tunnel on untrusted networks. See the
-  [wire protocol and security boundary](docs/authentication.md).
+  Every request and response has a connection-bound HMAC and sequence counter;
+  modified or replayed records fail before JSON decode. Contents remain plaintext.
+  Admission, management and release retain their separate authorization checks.
+
 - **Config identity:** a bounded status preflight rejects concrete cluster-wide config drift before
   the first Raft frame. Admitted genesis enables identity enforcement;
   a missing identity cannot substitute for runtime permission.

@@ -16,7 +16,7 @@ pub(super) enum ReconnectDecision {
 impl PeerLink {
     pub(super) fn reconnect_decision(
         &self,
-        stream: Option<&TcpStream>,
+        stream: Option<&mut crate::auth::Connection<TcpStream>>,
         local_semantics: FailoverSemantics,
         config_identity_enforced: bool,
     ) -> ReconnectDecision {
@@ -37,7 +37,7 @@ impl PeerLink {
     }
 }
 
-pub(super) fn idle_stream_is_usable(stream: &TcpStream) -> bool {
+pub(super) fn idle_stream_is_usable(stream: &mut crate::auth::Connection<TcpStream>) -> bool {
     // No RPC owns this stream: EOF or unsolicited bytes require a fresh channel.
-    matches!(stream.try_read(&mut [0; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    stream.idle_is_usable()
 }

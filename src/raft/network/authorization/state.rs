@@ -173,7 +173,7 @@ impl RaftAuthorization {
                     removed,
                 )?);
                 if pending.learner_applied.is_some()
-                    && current.learner_ids().any(|id| id == plan.consumer)
+                    && current.non_write_voter_ids().any(|id| id == plan.consumer)
                 {
                     result.memberships.push(make_membership(
                         vec![plan.previous_voters.clone(), plan.next_voters.clone()],

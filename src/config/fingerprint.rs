@@ -7,7 +7,10 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
-const FINGERPRINT_VERSION: u8 = 1;
+// #52: shorter cleanup fences require every peer to implement bounded batches.
+// #57: finite address lifetimes and writer expiry allow a shorter effect fence.
+// #58: shorter clock margins cannot coexist with old grants and quarantine bounds.
+const FINGERPRINT_VERSION: u8 = 5;
 const DOMAIN_SEPARATOR: &[u8] = b"keepafloatd-cluster-config";
 
 /// Versioned digest of the canonical cluster-wide configuration.
@@ -62,10 +65,6 @@ impl CanonicalBytes {
     fn field(&mut self, value: &[u8]) {
         self.u64(value.len() as u64);
         self.0.extend_from_slice(value);
-    }
-
-    fn text(&mut self, value: &str) {
-        self.field(value.as_bytes());
     }
 
     fn ip(&mut self, value: IpAddr) {
@@ -130,15 +129,12 @@ impl Config {
             );
         }
 
-        // #26: identity follows the effective table consumed by Raft and the OS layer. Hashing
-        // raw `interface` + `vlan` would falsely split two configurations that both resolve to
-        // the same pre-existing sub-interface (for example `eth0.100` and `eth0` + VLAN 100).
+        // #51: local interface/VLAN mappings do not affect shared VIP ownership.
         let vips = self.sorted_vips();
         canonical.u64(vips.len() as u64);
-        for (vip, interface) in vips {
+        for (vip, _) in vips {
             canonical.ip(vip.addr);
             canonical.u8(vip.prefix);
-            canonical.text(&interface);
         }
 
         canonical.u64(self.health.interval_ms);
@@ -215,6 +211,66 @@ failback_delay_secs: 10
             .cluster_config_fingerprint()
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn approved_clock_margin_requires_a_distinct_policy_identity() {
+        assert_eq!(
+            config(BASE).cluster_config_fingerprint().unwrap().version,
+            5
+        );
+    }
+
+    #[test]
+    fn fingerprint_ignores_local_interfaces_and_preserves_binding_targets() {
+        let local = config(BASE);
+        let remote = config(
+            &BASE
+                .replace("interface: eth0", "interface: eno1")
+                .replace("interface: bond0", "interface: ens3"),
+        );
+
+        assert_eq!(
+            local.cluster_config_fingerprint().unwrap(),
+            remote.cluster_config_fingerprint().unwrap()
+        );
+        assert_eq!(local.sorted_vips()[0].1, "eth0");
+        assert_eq!(local.sorted_vips()[1].1, "bond0.200");
+        assert_eq!(remote.sorted_vips()[0].1, "eno1");
+        assert_eq!(remote.sorted_vips()[1].1, "ens3.200");
+    }
+
+    #[test]
+    fn fingerprint_ignores_local_vlan_device_mapping() {
+        for variant in [
+            BASE.replace("vlan: 200", "vlan: 201"),
+            BASE.replace("interface: bond0\n    vlan: 200", "interface: ens3.300"),
+        ] {
+            assert_eq!(fingerprint(BASE), fingerprint(&variant));
+            assert_ne!(config(BASE).sorted_vips(), config(&variant).sorted_vips());
+        }
+    }
+
+    #[test]
+    fn fingerprint_versions_local_interface_policy_and_rejects_old_identity() {
+        let current = config(BASE).cluster_config_fingerprint().unwrap();
+        assert_eq!(current.version, 5);
+        let old = super::ClusterConfigFingerprint {
+            version: 1,
+            digest: current.digest,
+        };
+        for enforced in [false, true] {
+            assert!(!crate::raft::probe::config_identity_compatible(
+                current,
+                Some(old),
+                enforced
+            ));
+            assert!(!crate::raft::probe::config_identity_compatible(
+                old,
+                Some(current),
+                enforced
+            ));
+        }
     }
 
     #[test]
@@ -320,8 +376,6 @@ failback_delay_secs: 10
             BASE.replace("127.0.0.2:17102", "127.0.0.3:17102"),
             BASE.replace("2001:db8::100/64", "2001:db8::101/64"),
             BASE.replace("2001:db8::100/64", "2001:db8::100/96"),
-            BASE.replace("interface: bond0", "interface: bond1"),
-            BASE.replace("vlan: 200", "vlan: 201"),
             BASE.replace("interval_ms: 1000", "interval_ms: 1100"),
             BASE.replace("stale_secs: 5", "stale_secs: 6"),
             BASE.replace(
@@ -352,7 +406,7 @@ failback_delay_secs: 10
     fn fingerprint_has_a_versioned_fixed_width_display() {
         assert_eq!(
             fingerprint(BASE),
-            "v1:f910c8e193e3153962bedd4ad742c10588497f2efd31fdf709a49f7f7872d361"
+            "v5:887bc71ff7b272a1988eae738a89af274ccf34947f5f3024c8993d865a01ee13"
         );
     }
 
@@ -367,5 +421,40 @@ failback_delay_secs: 10
         let scope_four = ipv6.replace("[2001:db8::2]", "[fe80::1%4]");
 
         assert_ne!(fingerprint(&scope_three), fingerprint(&scope_four));
+    }
+
+    #[test]
+    fn shorter_clock_margin_policy_has_a_distinct_identity() {
+        assert_eq!(
+            config(BASE).cluster_config_fingerprint().unwrap().version,
+            5
+        );
+    }
+
+    #[test]
+    fn clock_margin_policy_rejects_all_earlier_fingerprint_versions() {
+        let current = config(BASE).cluster_config_fingerprint().unwrap();
+        assert_eq!(
+            current.version, 5,
+            "shorter clock bounds need a distinct policy identity"
+        );
+        for version in [1, 2, 3, 4] {
+            let old = super::ClusterConfigFingerprint {
+                version,
+                digest: current.digest,
+            };
+            for enforced in [false, true] {
+                assert!(!crate::raft::probe::config_identity_compatible(
+                    current,
+                    Some(old),
+                    enforced
+                ));
+                assert!(!crate::raft::probe::config_identity_compatible(
+                    old,
+                    Some(current),
+                    enforced
+                ));
+            }
+        }
     }
 }

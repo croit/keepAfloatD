@@ -128,6 +128,22 @@ only_restarted_holder_is_active() {
   [[ "${active}" -eq 1 ]]
 }
 
+read_address_protocol() {
+  local inst protocol
+  inst="$(instance_for_ip "${1:?}")" || return 1
+  protocol="$(node_sh "${1}" "sed -n 's/^address_protocol:[[:space:]]*//p' /etc/keepafloatd/config-${inst}.yaml")" || return 1
+  protocol="${protocol:-246}"
+  [[ "${protocol}" =~ ^[1-9][0-9]{0,2}$ ]] && (( protocol <= 255 )) || return 1
+  printf '%s\n' "${protocol}"
+}
+
+for ip in "${NODE_IPS[@]}"; do
+  if ! protocol="$(read_address_protocol "${ip}")" || (( protocol == foreign_protocol )); then
+    evid "ownership protocol preflight failed; recovery was not started"
+    exit 1
+  fi
+done
+
 backup_cluster_configs "${tag}"
 backup_live=1
 add_removed_vip_to_configs
@@ -139,10 +155,7 @@ check "cluster elects one leader with the temporary VIP configured" \
   wait_until 60 single_agreed_leader
 
 holder="$(wait_for_ipv4_holder 40 "${removed_vip}" 32 "${IFACE}")"
-holder_inst="$(instance_for_ip "${holder}")"
-address_protocol="$(node_sh "${holder}" "sed -n 's/^address_protocol:[[:space:]]*//p' /etc/keepafloatd/config-${holder_inst}.yaml")"
-address_protocol="${address_protocol:-246}"
-[[ "${address_protocol}" =~ ^[0-9]+$ ]] && (( address_protocol >= 1 && address_protocol <= 255 ))
+address_protocol="$(read_address_protocol "${holder}")"
 [[ "${address_protocol}" != "${foreign_protocol}" ]]
 evid "temporary VIP ${removed_vip} holder: ${holder}"
 check "new VIP is uniquely held" ipv4_vip_uniquely_held "${removed_vip}" 32 "${IFACE}"

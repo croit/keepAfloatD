@@ -182,6 +182,37 @@ replica_physical_id() { printf '2\\n'; }
                     self.assertEqual(result.returncode, 0 if mode == 'good' else 1, result.stderr)
                     self.assertEqual(result.stderr, '')
 
+    def test_startup_policy_accepts_cleanup_batch_metadata(self):
+        policy = record('INFO keepafloatd::raft: runtime admission timing '
+                        'cleanup_batch_size=4 quarantine_ms=98600 '
+                        'vip_activation_ms=74800 startup_safety_wait_ms=173400', 100)
+        admitted = record('INFO keepafloatd::raft::admission::runtime::driver: '
+                          'runtime admission acquired replica=' + REPLICA, 200)
+        self.assertEqual(self.check('startup-budget', [policy]), 173400)
+        with self.assertRaises(evidence.EvidencePending):
+            self.check('activation', [policy, admitted], '74800199', '1')
+        self.assertEqual(self.check('activation', [policy, admitted], '74800200', '1'),
+                         REPLICA)
+
+    def test_startup_policy_rejects_malformed_cleanup_metadata(self):
+        prefix = 'INFO keepafloatd::raft: runtime admission timing '
+        suffix = ('quarantine_ms=98600 vip_activation_ms=74800 '
+                  'startup_safety_wait_ms=173400')
+        for metadata in ['cleanup_batch_size=0 ', 'cleanup_batch_size=-1 ',
+                         'cleanup_batch_size=04 ', 'cleanup_batch_size=unknown ',
+                         'cleanup_batch_size=4 cleanup_batch_size=4 ',
+                         'unknown=4 ', 'cleanup_batch_size=1000000000000 ']:
+            with self.subTest(metadata=metadata), self.assertRaises(ValueError):
+                self.check('startup-budget', [record(prefix + metadata + suffix)])
+
+    def test_startup_policy_with_cleanup_metadata_still_validates_timings(self):
+        prefix = 'INFO keepafloatd::raft: runtime admission timing cleanup_batch_size=4 '
+        for timing in ['quarantine_ms=0 vip_activation_ms=74800 startup_safety_wait_ms=74800',
+                       'quarantine_ms=98600 vip_activation_ms=0 startup_safety_wait_ms=98600',
+                       'quarantine_ms=98600 vip_activation_ms=74800 startup_safety_wait_ms=173399']:
+            with self.subTest(timing=timing), self.assertRaises(ValueError):
+                self.check('startup-budget', [record(prefix + timing)])
+
     def test_pending_cli_is_distinct_from_invalid_journal(self):
         policy = record('INFO keepafloatd::raft: runtime admission timing quarantine_ms=13000 vip_activation_ms=79000 startup_safety_wait_ms=92000')
         for raw, expected in [('', 2), ('{', 1), (json.dumps(policy), 0),

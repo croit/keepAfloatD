@@ -178,6 +178,25 @@ mod tests {
     use std::process::{ExitStatus, Output};
 
     #[test]
+    fn bound_addresses_have_a_finite_kernel_lifetime_without_a_supervisor() {
+        for (address, prefix) in [("192.0.2.30", 24), ("2001:db8::30", 64)] {
+            let lease = super::super::lease::AddressLease::prepare(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .unwrap();
+            let arguments = lease.arguments(address.parse().unwrap(), prefix, "test0");
+            let lifetime = arguments
+                .windows(2)
+                .find(|pair| pair[0] == "valid_lft")
+                .and_then(|pair| pair[1].parse::<u32>().ok());
+            assert!(
+                lifetime.is_some_and(|seconds| seconds > 0 && seconds < u32::MAX),
+                "#57: {address} must expire in the kernel even when its owner cannot run: {arguments:?}"
+            );
+        }
+    }
+
+    #[test]
     fn delete_command_preserves_family_prefix_and_interface() {
         for (address, prefix, family) in [("192.0.2.30", 24, "-4"), ("2001:db8::30", 64, "-6")] {
             let command = delete_command(address.parse().unwrap(), prefix, "test0.200");

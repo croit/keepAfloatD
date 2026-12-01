@@ -56,7 +56,10 @@ impl Fixture {
         }
     }
 
-    fn request(&mut self, secret: &str) -> tokio::task::JoinHandle<TcpStream> {
+    fn request(
+        &mut self,
+        secret: &str,
+    ) -> tokio::task::JoinHandle<Result<crate::auth::Connection<TcpStream>, TcpStream>> {
         self.request_as(secret, 1)
     }
 
@@ -64,7 +67,7 @@ impl Fixture {
         &mut self,
         secret: &str,
         authenticated_id: u64,
-    ) -> tokio::task::JoinHandle<TcpStream> {
+    ) -> tokio::task::JoinHandle<Result<crate::auth::Connection<TcpStream>, TcpStream>> {
         self.request_as_replica(secret, test_replica(authenticated_id))
     }
 
@@ -72,7 +75,7 @@ impl Fixture {
         &mut self,
         secret: &str,
         replica: crate::raft::admission::ReplicaId,
-    ) -> tokio::task::JoinHandle<TcpStream> {
+    ) -> tokio::task::JoinHandle<Result<crate::auth::Connection<TcpStream>, TcpStream>> {
         let mut client = self.client.take().unwrap();
         let secret = secret.to_owned();
         let genesis = self.genesis.clone();
@@ -87,8 +90,15 @@ impl Fixture {
             .await;
             let Ok(authenticated) = authenticated else {
                 client.shutdown().await.unwrap();
-                return client;
+                return Err(client);
             };
+            let mut client = crate::auth::test_finish_connection(
+                client,
+                &authenticated,
+                Some(&secret),
+                crate::auth::Listener::Submit,
+                true,
+            );
             let signed = crate::raft::admission::SignedAdmission::sign(
                 Some(&secret),
                 proof::RELEASE_REQUEST_ROLE,
@@ -109,7 +119,7 @@ impl Fixture {
             write_submit_frame_with_timeout(&mut client, &body, Duration::from_secs(1))
                 .await
                 .unwrap();
-            client
+            Ok(client)
         })
     }
 }
@@ -209,9 +219,9 @@ async fn accept_error_does_not_stop_submit_listener() {
     tokio::time::advance(Duration::from_secs(1)).await;
     tokio::time::resume();
     let request = async {
-        let mut client = TcpStream::connect(address).await.unwrap();
-        crate::auth::client(
-            &mut client,
+        let client = TcpStream::connect(address).await.unwrap();
+        let mut client = crate::auth::connect(
+            client,
             crate::auth::Peer::for_replica(test_replica(1), None, true),
             1,
             Some("admission-test-secret"),
@@ -317,7 +327,7 @@ async fn submit_retains_only_authenticated_slots_until_completion_or_cancellatio
                 .await
                 .unwrap()
                 .unwrap();
-            let body = read_framed_bounded(&mut client, SUBMIT_FRAME_MAX_BYTES)
+            let body = read_framed_bounded(client.as_mut().unwrap(), SUBMIT_FRAME_MAX_BYTES)
                 .await
                 .unwrap();
             let signed: crate::raft::admission::SignedAdmission<SubmitResponse> =

@@ -12,14 +12,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
-async fn write_frame(stream: &mut TcpStream, body: &[u8]) -> anyhow::Result<()> {
-    let mut frame = u32::try_from(body.len())?.to_be_bytes().to_vec();
-    frame.extend_from_slice(body);
-    stream.write_all(&frame).await?;
+async fn write_frame(
+    stream: &mut crate::auth::Connection<TcpStream>,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    stream.write(body).await?;
     Ok(())
 }
 
-async fn read_frame(stream: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
+async fn read_frame(stream: &mut crate::auth::Connection<TcpStream>) -> anyhow::Result<Vec<u8>> {
     let (bytes, ()) = crate::frame::read(stream, 4096, |_| Ok(()))
         .await
         .map_err(crate::frame::ReadError::into_io)?;
@@ -37,15 +38,19 @@ async fn signed_release_submit(
     tokio::time::timeout(Duration::from_secs(1), async {
         let mut address: std::net::SocketAddr = cfg.raft_listen.parse()?;
         address.set_port(port);
-        let mut stream = test_cluster_connect_to(&address.to_string()).await?;
-        let authenticated = crate::auth::client_bound(
-            &mut stream,
+        let stream = test_cluster_connect_to(&address.to_string()).await?;
+        let mut stream = crate::auth::connect(
+            stream,
             crate::auth::Peer::for_replica(replica, Some(genesis.epoch), true),
             replica.physical_id,
             cfg.cluster_secret.as_deref(),
             crate::auth::Listener::Submit,
         )
         .await?;
+        let authenticated = crate::auth::AuthenticatedPeer {
+            peer: stream.peer,
+            binding: stream.binding,
+        };
         anyhow::ensure!(
             authenticated.peer.replica() == Some(replica),
             "submit responder changed its boot"
@@ -62,7 +67,7 @@ async fn signed_release_submit(
         // EOF orders source-permit reuse after the server drops the request handler.
         let mut trailing = [0];
         anyhow::ensure!(
-            stream.read(&mut trailing).await? == 0,
+            stream.test_raw_mut().read(&mut trailing).await? == 0,
             "submit server sent data after its response"
         );
         Ok(applied)
@@ -99,15 +104,19 @@ async fn signed_release_submit_waits_for_server_close_after_verified_acknowledge
     let server_cfg = cfg.clone();
     // Lifetime: the test closes the server and joins it before returning.
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let authenticated = crate::auth::server_bound(
-            &mut stream,
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = crate::auth::accept(
+            stream,
             crate::auth::Peer::for_replica(replica, None, true),
             server_cfg.cluster_secret.as_deref(),
             crate::auth::Listener::Submit,
         )
         .await
         .unwrap();
+        let authenticated = crate::auth::AuthenticatedPeer {
+            peer: stream.peer,
+            binding: stream.binding,
+        };
         assert_eq!(authenticated.peer.replica(), Some(replica));
         let request = read_frame(&mut stream).await.unwrap();
         let reply = test_wire::acknowledge_request(

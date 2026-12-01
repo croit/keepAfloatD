@@ -3,7 +3,6 @@ use crate::auth::{Listener, Peer};
 use crate::raft::probe::{ClusterStatusRequest, ClusterStatusResponse};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
@@ -71,19 +70,23 @@ async fn serve_foreign_peer(
 }
 
 async fn answer_foreign_status(
-    mut stream: TcpStream,
+    stream: TcpStream,
     cfg: Arc<Config>,
     replies: Arc<[AtomicUsize; 2]>,
 ) {
     let peer = crate::raft::types::test_replica(cfg.node_id);
-    let authenticated = crate::auth::server_bound(
-        &mut stream,
+    let mut stream = crate::auth::accept(
+        stream,
         Peer::for_replica(peer, None, true),
         cfg.cluster_secret.as_deref(),
         Listener::Raft,
     )
     .await
     .unwrap();
+    let authenticated = crate::auth::AuthenticatedPeer {
+        peer: stream.peer,
+        binding: stream.binding,
+    };
     let (bytes, ()) = crate::frame::read(&mut stream, 64 * 1024, |_| Ok(()))
         .await
         .unwrap();
@@ -100,14 +103,13 @@ async fn answer_foreign_status(
         ..Default::default()
     };
     let body = serde_json::to_vec(&BTreeMap::from([("status", response)])).unwrap();
-    stream.write_u32(body.len() as u32).await.unwrap();
-    stream.write_all(&body).await.unwrap();
+    stream.write(&body).await.unwrap();
     replies[request.probe_from as usize - 1].fetch_add(1, Ordering::SeqCst);
 }
 
 #[tokio::test(start_paused = true)]
 async fn reachable_foreign_config_minority_cannot_veto_majority_health_progress() {
-    let mut cluster = ClusterFixture::bind(3).await;
+    let mut cluster = ClusterFixture::bind_for_restart(3).await;
     let foreign = ForeignPeer::start(&mut cluster).await;
     let mut nodes = Vec::new();
     for index in 0..2 {
@@ -149,7 +151,7 @@ async fn reachable_foreign_config_minority_cannot_veto_majority_health_progress(
 
 #[tokio::test(start_paused = true)]
 async fn foreign_config_peer_cannot_supply_the_missing_matching_quorum() {
-    let mut cluster = ClusterFixture::bind(3).await;
+    let mut cluster = ClusterFixture::bind_for_restart(3).await;
     let foreign = ForeignPeer::start(&mut cluster).await;
     drop(cluster.take_raft(1));
     let mut node = Node::start(cluster.config(0, &[]), cluster.take_raft(0)).await;

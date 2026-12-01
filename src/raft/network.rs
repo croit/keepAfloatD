@@ -33,6 +33,7 @@
 //! write inside the timeout safety margin; a later response is dropped and the connection closes.
 
 mod admission_rpc;
+mod append;
 pub mod authorization;
 mod client;
 mod inbound;
@@ -68,6 +69,7 @@ pub(super) use status::{UnauthenticatedDiscovery, probe_peer_status};
 use super::tasks::{CleanExit, SupervisedTask, spawn_supervised_task, stop_supervised_tasks};
 use super::types::{FailoverSemantics, TypeConfig};
 use super::{KafRaft, KafStorageState};
+use crate::auth::Connection;
 use crate::config::{ClusterConfigFingerprint, Config};
 use anyhow::Context;
 use authorization::{AdmissionController, ReplicaId};
@@ -109,7 +111,7 @@ impl std::error::Error for DestinationBootChanged {}
 /// `TcpStream` is replaced on (re)connect. Locking is exclusive but per-peer.
 struct PeerLink {
     address: String,
-    stream: Mutex<Option<TcpStream>>,
+    stream: Mutex<Option<Connection<TcpStream>>>,
     advertises_v2: AtomicBool,
     advertises_config_identity: AtomicBool,
     remote_replica: std::sync::RwLock<Option<ReplicaId>>,
@@ -167,7 +169,7 @@ async fn connect_peer_stream(
     state_ref: &RwLock<KafStorageState>,
     fingerprint: ClusterConfigFingerprint,
     local_replica: ReplicaId,
-) -> anyhow::Result<TcpStream> {
+) -> anyhow::Result<Connection<TcpStream>> {
     // Advertise the committed incarnation at connect time; the peer fences stale survivors.
     let (epoch, advertises_v2, identity_enforced) = {
         let state = state_ref.read().await;
@@ -336,7 +338,7 @@ impl RaftNetworkImpl {
                             (state.failover_semantics, state.config_identity_enforced)
                         };
                         match link.reconnect_decision(
-                            cached.as_ref(),
+                            cached.as_mut(),
                             local_semantics,
                             config_identity_enforced,
                         ) {
@@ -751,7 +753,7 @@ mod tests {
     pub(super) async fn attach_loopback_stream(
         network: &RaftNetworkImpl,
         target: u64,
-    ) -> TcpStream {
+    ) -> crate::auth::Connection<TcpStream> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (client, accepted) = tokio::time::timeout(Duration::from_secs(1), async {
@@ -759,10 +761,11 @@ mod tests {
         })
         .await
         .expect("loopback connection must not stall");
-        *network.peers.get(&target).unwrap().stream.lock().await = Some(client.unwrap());
+        *network.peers.get(&target).unwrap().stream.lock().await =
+            Some(crate::auth::test_connection(client.unwrap(), true));
         *network.peers[&target].remote_replica.write().unwrap() =
             Some(crate::raft::types::test_replica(target));
-        accepted.unwrap().0
+        crate::auth::test_connection(accepted.unwrap().0, false)
     }
 
     struct RejectSerialize;
@@ -853,11 +856,7 @@ mod tests {
                 serde_json::to_value(super::testing::vote_request()).unwrap()
             );
             let response = encode(Operation::Vote, &super::testing::vote_response(true)).unwrap();
-            server
-                .write_all(&(response.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            server.write_all(&response).await.unwrap();
+            server.write(&response).await.unwrap();
         });
 
         let response: Value = network
@@ -948,11 +947,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             read_framed_bounded(&mut server, 1_024).await.unwrap();
             let response = b"not-json";
-            server
-                .write_all(&(response.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            server.write_all(response).await.unwrap();
+            server.write(response).await.unwrap();
         });
 
         let error = network
@@ -1005,6 +1000,7 @@ mod tests {
                 .await
                 .unwrap();
             framing_server
+                .test_raw_mut()
                 .write_all(&1_025_u32.to_be_bytes())
                 .await
                 .unwrap();
@@ -1103,3 +1099,6 @@ mod tests {
         let _ = server_task.await;
     }
 }
+
+#[cfg(test)]
+mod record_tests;

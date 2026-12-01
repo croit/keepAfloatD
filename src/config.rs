@@ -2,12 +2,12 @@
 //!
 //! All cluster-wide invariants must be identical on every node:
 //! - `peers` list (same ids, same `raft_address` and `client_submit_address` per id),
-//! - `vips` list (same set, order normalized internally by sorting addresses),
+//! - VIP addresses and prefixes (order normalized internally by sorting addresses),
 //! - `health.interval_ms`, `health.stale_secs` and `cluster_secret` (so that staleness filtering,
 //!   activation delays and authentication are derived deterministically and pass between peers).
 //!
 //! Per-host fields that legitimately differ:
-//! - `node_id`, `raft_listen`, `client_submit_listen`, `address_protocol`.
+//! - `node_id`, `raft_listen`, `client_submit_listen`, `address_protocol`, VIP interface/VLAN mapping.
 //!
 //! Cluster formation is automatic (see [`crate::raft::start_raft`]).
 
@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
+pub(crate) mod file;
 mod fingerprint;
 mod secret;
+pub(crate) mod startup;
 mod validation;
 mod vip_validation;
 
@@ -50,9 +52,9 @@ const INSECURE_CLUSTER_SECRET_PLACEHOLDER: &str = "replace-me-with-a-random-32-b
 
 /// Top-level daemon configuration (one file per process).
 ///
-/// All members of a cluster must share the same `peers`, `vips`, `health.interval_ms`,
+/// All members must share `peers`, VIP addresses/prefixes, `health.interval_ms`,
 /// `health.stale_secs`, `cluster_secret`, `max_frame_bytes` and timing-relevant tuning. Node-local
-/// process/effect fields such as [`Config::node_id`], listen addresses, health command,
+/// process/effect fields such as [`Config::node_id`], listen addresses, VIP interfaces, health command,
 /// `address_protocol`, `dry_run`, and notify may differ per host.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -370,10 +372,20 @@ impl Default for RaftTuneConfig {
 impl Config {
     /// Load + validate + normalize a YAML config.
     pub fn load_path(path: impl AsRef<Path>) -> anyhow::Result<Arc<Self>> {
-        let raw = std::fs::read_to_string(path.as_ref())
+        let raw = file::read_snapshot(path.as_ref())
             .with_context(|| format!("read {}", path.as_ref().display()))?;
-        let mut c: Config = serde_yaml::from_str(&raw).context("parse yaml")?;
-        c.resolve_secret(path.as_ref())?;
+        let raw = std::str::from_utf8(&raw).context("configuration must be UTF-8")?;
+        Self::parse_snapshot(raw, path.as_ref(), true)
+    }
+
+    /// Validate a complete snapshot and resolve secret paths relative to its source file.
+    pub(crate) fn parse_snapshot(
+        raw: &str,
+        path: &Path,
+        report_permissions: bool,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut c: Config = serde_yaml::from_str(raw).context("parse yaml")?;
+        c.resolve_secret(path, report_permissions)?;
         c.normalize()?;
         Ok(Arc::new(c))
     }
@@ -402,7 +414,7 @@ impl Config {
         self.peers.iter().filter(|p| p.id != self.node_id).collect()
     }
 
-    /// Sorted VIPs for deterministic assignment (same order on every node).
+    /// Sorted VIP addresses with this node's effective binding interfaces.
     ///
     /// When a VIP has a `vlan` tag, the returned interface is `{interface}.{vlan}` (e.g.
     /// `eth0.100`). Callers receive only the effective interface and need no VLAN awareness.

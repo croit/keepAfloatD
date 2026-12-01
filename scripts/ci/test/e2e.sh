@@ -21,12 +21,14 @@ case "${E2E_SUITE:-all}" in
     bash ./tests/e2e/scripts/run22.sh
     bash ./tests/e2e/scripts/run5.sh
     bash ./tests/e2e/scripts/run26.sh
+    bash ./tests/e2e/scripts/run51.sh
     ;;
   core) bash ./tests/e2e/scripts/run.sh ;;
   timing) bash ./tests/e2e/scripts/run22.sh ;;
   membership)
     bash ./tests/e2e/scripts/run5.sh
     bash ./tests/e2e/scripts/run26.sh
+    bash ./tests/e2e/scripts/run51.sh
     ;;
   *) printf 'Unknown E2E_SUITE: %s\n' "$E2E_SUITE" >&2; exit 2 ;;
 esac

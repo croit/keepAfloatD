@@ -8,7 +8,7 @@ use tokio::time::Instant;
 mod admission;
 mod timing;
 pub(crate) use admission::RuntimeAuthority;
-pub(crate) use timing::LeaseTiming;
+pub(crate) use timing::{LeaseTiming, clock_bound};
 
 /// Immutable identity of one admitted runtime; never part of replicated state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -94,9 +94,9 @@ pub(super) async fn forward_release(
         .get_peer(leader.physical_id)
         .context("release leader is not configured")?
         .client_submit_address;
-    let mut stream = connect_from_advertised(&cfg.client_submit_listen, address).await?;
-    let authenticated = crate::auth::client_bound(
-        &mut stream,
+    let stream = connect_from_advertised(&cfg.client_submit_listen, address).await?;
+    let mut stream = crate::auth::connect(
+        stream,
         crate::auth::Peer::for_replica(
             authority.local(),
             Some(authority.session.context().genesis.epoch),
@@ -108,7 +108,7 @@ pub(super) async fn forward_release(
     )
     .await?;
     anyhow::ensure!(
-        authenticated.peer.replica() == Some(leader),
+        stream.peer.replica() == Some(leader),
         "submit leader boot changed"
     );
     authority.check(leader).await?;
@@ -117,7 +117,7 @@ pub(super) async fn forward_release(
         RELEASE_REQUEST_ROLE,
         authority.local(),
         leader,
-        authenticated.binding,
+        stream.binding,
         ReleaseEnvelope {
             genesis: authority.session.context().genesis.clone(),
             request,
@@ -132,7 +132,7 @@ pub(super) async fn forward_release(
         RELEASE_RESPONSE_ROLE,
         leader,
         authority.local(),
-        authenticated.binding,
+        stream.binding,
     )?;
     authority.check(leader).await?;
     let response = response.payload.accepted()?;

@@ -61,3 +61,4 @@ RUN cp /opt/keepafloatd-tests/configs/a.yaml /opt/keepafloatd-tests/configs26-eq
     && printf '\nfailback: false\nfailback_delay_secs: 99\n' >> /opt/keepafloatd-tests/configs26-equivalent/c.yaml
 COPY scripts/health.sh /opt/keepafloatd-tests/health.sh
 COPY scripts/address-commands-finished.sh /opt/keepafloatd-tests/address-commands-finished.sh
+COPY scripts/local-interface.sh /opt/keepafloatd-tests/local-interface.sh

@@ -7,7 +7,6 @@ import json
 import pathlib
 import secrets
 import socket
-import struct
 import sys
 import threading
 
@@ -23,7 +22,7 @@ def encode(value):
 
 def record_tag(secret, role, sender, recipient, binding, payload):
     body = encode([binding, payload])
-    transcript = b"keepafloatd-admission-record\0" + bytes((3, 1, role))
+    transcript = b"keepafloatd-admission-record\0" + bytes((auth_wire.VERSION, 1, role))
     for replica in (sender, recipient):
         physical, boot = replica.split(":")
         transcript += int(physical, 16).to_bytes(8, "big") + bytes.fromhex(boot)
@@ -39,9 +38,9 @@ def handshake(stream, secret):
     stream.sendall(auth_wire.proof(secret, 3, request, response))
     fields = auth_wire.HELLO.unpack(request)
     replica = f"{peer:016x}:{fields[-1].hex()}" if fields[-2] else None
-    binding = hashlib.sha256(b"keepafloatd-admission-channel\0" + bytes((3,))
-                             + request + response).digest()
-    return peer, replica, list(binding)
+    binding = auth_wire.channel_binding(request, response)
+    protected = auth_wire.Connection(stream, peer, secret, 1, binding, False)
+    return protected, peer, replica, list(binding)
 
 
 def management(request, secret, peer, replica, binding):
@@ -70,31 +69,18 @@ def management(request, secret, peer, replica, binding):
     return encode({"admission_control": record})
 
 
-def read_exact(stream, count):
-    data = bytearray()
-    while len(data) < count:
-        chunk = stream.recv(count - len(data))
-        if not chunk:
-            raise EOFError("peer disconnected")
-        data.extend(chunk)
-    return bytes(data)
-
-
 def answer(stream, secret):
     with stream:
         stream.settimeout(1)
         try:
-            node_id, replica, binding = handshake(stream, secret)
+            stream, node_id, replica, binding = handshake(stream, secret)
             if node_id not in (2, 3):
                 raise ValueError("unexpected peer")
-            size = struct.unpack("!I", read_exact(stream, 4))[0]
-            if size > 65536:
-                raise ValueError("oversized discovery request")
-            envelope = json.loads(read_exact(stream, size), object_pairs_hook=auth_wire._unique_fields)
+            envelope = json.loads(stream.read_frame(65536), object_pairs_hook=auth_wire._unique_fields)
             if set(envelope) == {"admission_control"}:
                 response = management(envelope["admission_control"], secret, node_id, replica, binding)
                 if response is not None:
-                    stream.sendall(struct.pack("!I", len(response)) + response)
+                    stream.send_frame(response)
                 return
             if set(envelope) != {"status"}:
                 return
@@ -112,7 +98,7 @@ def answer(stream, secret):
                 "supports_config_identity_v1": True,
                 "config_identity_enforced": False,
             })
-            stream.sendall(struct.pack("!I", len(response)) + response)
+            stream.send_frame(response)
         except (OSError, EOFError):
             pass  # Reconnect workers may abandon an unused stream.
         except (ValueError, KeyError) as error:

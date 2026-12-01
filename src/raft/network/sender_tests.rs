@@ -127,9 +127,9 @@ async fn assert_sender_admission(kind: &str, sender: u64) {
     network.tasks.lock().await.push(task);
 
     let result = tokio::time::timeout(Duration::from_secs(1), async {
-        let mut stream = TcpStream::connect(address).await.unwrap();
-        write_replica_handshake(
-            &mut stream,
+        let stream = TcpStream::connect(address).await.unwrap();
+        let mut stream = write_replica_handshake(
+            stream,
             crate::raft::types::test_replica(2),
             1,
             Some("network-test-secret"),

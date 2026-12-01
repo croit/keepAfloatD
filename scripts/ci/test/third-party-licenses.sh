@@ -32,10 +32,12 @@ inventory_pairs() {
 if [ "${1:-}" = "--write" ]; then
   INVENTORY="${ROOT}/THIRD_PARTY_LICENSES.md"
   META="${TEMP_DIR}/meta.txt"
-  (cd "${ROOT}" && cargo metadata --format-version 1 --locked) \
-    | jq -r '.packages[] | select(.name != "keepafloatd")
-             | "\(.license // "NONE")\t\(.name)\t\(.version)"' \
-    | LC_ALL=C sort > "${META}"
+  # #58: POSIX pipelines hide earlier failures; finish each stage before replacing the inventory.
+  (cd "${ROOT}" && cargo metadata --format-version 1 --locked) > "${TEMP_DIR}/metadata.json"
+  jq -r '.packages[] | select(.name != "keepafloatd")
+         | "\(.license // "NONE")\t\(.name)\t\(.version)"' \
+    "${TEMP_DIR}/metadata.json" > "${TEMP_DIR}/packages.txt"
+  LC_ALL=C sort "${TEMP_DIR}/packages.txt" > "${META}"
   CRATES=$(wc -l < "${META}" | tr -d ' ')
   EXPRESSIONS=$(cut -f 1 "${META}" | LC_ALL=C sort -u | wc -l | tr -d ' ')
   HEAD_END=$(grep -n '^## Observed License Expressions$' "${INVENTORY}" | cut -d : -f 1)

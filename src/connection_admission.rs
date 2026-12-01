@@ -122,12 +122,36 @@ pub(crate) async fn connect_from_advertised(
     } else {
         tokio::net::TcpSocket::new_v6()?
     };
+    #[cfg(test)]
+    if test_support::resets_on_close(local.ip()) {
+        socket.set_zero_linger()?;
+    }
     socket.bind(local)?;
     // A blackhole route can surface as InvalidInput before any protocol exchange.
     socket
         .connect(remote)
         .await
         .map_err(|error| anyhow::Error::new(error).context(ConnectFailed))
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::BTreeSet;
+    use std::net::IpAddr;
+    use std::sync::{Mutex, OnceLock};
+
+    fn reset_sources() -> &'static Mutex<BTreeSet<IpAddr>> {
+        static SOURCES: OnceLock<Mutex<BTreeSet<IpAddr>>> = OnceLock::new();
+        SOURCES.get_or_init(Mutex::default)
+    }
+
+    pub(crate) fn reset_source_on_close(source: IpAddr) {
+        reset_sources().lock().unwrap().insert(source);
+    }
+
+    pub(super) fn resets_on_close(source: IpAddr) -> bool {
+        reset_sources().lock().unwrap().contains(&source)
+    }
 }
 
 #[cfg(test)]

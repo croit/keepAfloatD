@@ -60,12 +60,42 @@ if assert_no_duplicate_holders; then fail 'unreadable live node accepted'; exit 
 printf 'ok - overlapping ownership and failed observations are rejected\n'
 
 (
+  service_is_running() { return 0; }
+  node_vip_addresses() {
+    printf '2: eth0 inet 10.50.0.101/32 scope global eth0\n'
+    # Keep writing after grep can already match, as docker exec can do.
+    for ((i = 0; i < 4096; i++)); do
+      printf '2: eth0 inet 192.0.2.1/32 scope global eth0\n' || return
+    done
+  }
+  node_has_vip_bound node-a 10.50.0.101 || {
+    fail 'present VIP was lost when its observation writer received SIGPIPE'
+    exit 1
+  }
+  if node_has_vip_bound node-a 10.50.0.102; then
+    fail 'absent VIP accepted'; exit 1
+  fi
+  node_vip_addresses() {
+    printf '2: eth0 inet 10.50.0.101/32 scope global eth0\n'
+    return 1
+  }
+  if node_has_vip_bound node-a 10.50.0.101; then
+    fail 'failed partial observation accepted'; exit 1
+  fi
+)
+printf 'ok - VIP observation consumes complete successful output without SIGPIPE\n'
+
+(
   compose() {
     printf '%s\n' 'runtime admission timing quarantine_ms=4000' \
       'runtime admission timing quarantine_ms=130001'
   }
-  [[ "$(admission_exit_budget_seconds node-a 20)" == 53 ]]
-  [[ "$(admission_pause_seconds node-a)" == 34 ]]
+  [[ "$(admission_exit_budget_seconds node-a 20)" == 104 ]]
+  [[ "$(admission_pause_seconds node-a)" == 85 ]]
+  compose() { printf "%s\n" "runtime admission timing quarantine_ms=34326"; }
+  [[ "$(admission_pause_seconds node-a)" == 23 ]]
+  compose() { printf "%s\n" "runtime admission timing quarantine_ms=1562"; }
+  [[ "$(admission_pause_seconds node-a)" == 3 ]]
   for value in 0 invalid 1.5; do
     compose() { printf 'runtime admission timing quarantine_ms=%s\n' "${value}"; }
     if admission_exit_budget_seconds node-a 20 >/dev/null; then
@@ -80,7 +110,7 @@ printf 'ok - overlapping ownership and failed observations are rejected\n'
     fail 'reused a previous boot permission budget'; exit 1
   fi
 )
-printf 'ok - permission expiry uses current-boot quarantine divided by four\n'
+printf 'ok - permission expiry uses current-boot quarantine with the 5/4 clock margin and log rounding\n'
 
 (
   fixture_watchdog_arm() { :; }

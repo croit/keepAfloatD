@@ -5,7 +5,7 @@ use crate::config::VipAddr;
 use anyhow::Context;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::process::Output;
 use std::sync::Arc;
@@ -81,6 +81,18 @@ impl OwnershipMarker {
         address: IpAddr,
         prefix: u8,
     ) -> anyhow::Result<()> {
+        self.verify_address_absent(address, prefix).await?;
+        self.delete(address).await.map_err(|error| {
+            anyhow::anyhow!("address is absent but ownership marker cleanup failed: {error}")
+        })
+    }
+
+    /// #56: marker removal requires absence of the host, including every prefix.
+    pub(super) async fn verify_address_absent(
+        &self,
+        address: IpAddr,
+        prefix: u8,
+    ) -> anyhow::Result<()> {
         let mut probe_command = presence_probe_command(address, prefix);
         let probe = self
             .runner
@@ -94,9 +106,7 @@ impl OwnershipMarker {
             address_absent,
             "address absence could not be proven, ownership marker retained"
         );
-        self.delete(address).await.map_err(|error| {
-            anyhow::anyhow!("address is absent but ownership marker cleanup failed: {error}")
-        })
+        Ok(())
     }
 }
 
@@ -129,7 +139,8 @@ pub(super) struct OwnershipDiscovery {
     pub(super) marker_routes: Vec<IpAddr>,
 }
 
-type AddressInventory = BTreeMap<(IpAddr, String), (VipAddr, String)>;
+// #56: Linux permits several prefixes for one IPv4 address on an interface.
+type AddressInventory = BTreeMap<(IpAddr, String, u8), (VipAddr, String)>;
 
 #[cfg(test)]
 pub(super) fn parse_owned_addresses(
@@ -188,7 +199,7 @@ fn parse_address_inventory(
                 },
                 interface.ifname.clone(),
             );
-            let key = (address, interface.ifname.clone());
+            let key = (address, interface.ifname.clone(), prefixlen);
             addresses.insert(key.clone(), target.clone());
             if marked {
                 owned.insert(key, target);
@@ -265,14 +276,16 @@ pub(super) fn parse_ownership_discovery(
     marker_routes.sort_unstable();
     marker_routes.dedup();
     for address in &marker_routes {
-        let mut matches = addresses
+        let mut interface = None;
+        for (key, target) in addresses
             .iter()
-            .filter(|((candidate, _), _)| candidate == address);
-        if let Some((key, target)) = matches.next() {
+            .filter(|((candidate, _, _), _)| candidate == address)
+        {
             anyhow::ensure!(
-                matches.next().is_none(),
+                interface.is_none_or(|previous| previous == &key.1),
                 "marked address {address} is attached to multiple interfaces"
             );
+            interface = Some(&key.1);
             owned.insert(key.clone(), target.clone());
         }
     }
@@ -443,15 +456,24 @@ pub(super) fn merge_cleanup_targets(
     configured: &[(VipAddr, String)],
     discovered: Vec<(VipAddr, String)>,
 ) -> Vec<(VipAddr, String)> {
+    let discovered_hosts: BTreeSet<_> = discovered
+        .iter()
+        .map(|(vip, interface)| (vip.addr, interface.as_str()))
+        .collect();
     let mut targets = BTreeMap::new();
-    for (vip, interface) in configured.iter().cloned() {
-        targets.insert((vip.addr, interface.clone()), (vip, interface));
+    for (vip, interface) in configured {
+        if !discovered_hosts.contains(&(vip.addr, interface.as_str())) {
+            targets.insert(
+                (vip.addr, interface.clone(), vip.prefix),
+                (*vip, interface.clone()),
+            );
+        }
     }
     // Kernel discovery is authoritative for the prefix currently attached to an interface. If
     // YAML changed the prefix while the daemon was down, trying the new prefix first would make
     // `ip addr del` fail and startup would abort before reaching the actual crash orphan.
     for (vip, interface) in discovered {
-        targets.insert((vip.addr, interface.clone()), (vip, interface));
+        targets.insert((vip.addr, interface.clone(), vip.prefix), (vip, interface));
     }
     targets.into_values().collect()
 }
@@ -672,6 +694,53 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn discovery_preserves_every_prefix_of_one_owned_address() {
+        for prefixes in [[24, 32], [32, 24]] {
+            for address_protocol in [None, Some(246)] {
+                let addresses = serde_json::to_vec(&serde_json::json!([{
+                    "ifname": "eth0",
+                    "addr_info": prefixes.map(|prefix| {
+                        let mut value = serde_json::json!({
+                            "family": "inet", "local": "192.0.2.30", "prefixlen": prefix
+                        });
+                        if let Some(protocol) = address_protocol {
+                            value["protocol"] = protocol.into();
+                        }
+                        value
+                    })
+                }]))
+                .unwrap();
+                let routes = if address_protocol.is_some() {
+                    &b"[]"[..]
+                } else {
+                    &br#"[{"type":"throw","dst":"192.0.2.30","table":10246,"protocol":246}]"#[..]
+                };
+                let discovered = parse_ownership_discovery(&addresses, routes, b"[]", 246).unwrap();
+                assert_eq!(
+                    discovered.addresses,
+                    vec![
+                        ("192.0.2.30/24".parse::<VipAddr>().unwrap(), "eth0".into()),
+                        ("192.0.2.30/32".parse::<VipAddr>().unwrap(), "eth0".into()),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_targets_preserve_all_discovered_prefixes_without_stale_config_prefix() {
+        let configured = vec![("192.0.2.30/28".parse::<VipAddr>().unwrap(), "eth0".into())];
+        let expected = vec![
+            ("192.0.2.30/24".parse::<VipAddr>().unwrap(), "eth0".into()),
+            ("192.0.2.30/32".parse::<VipAddr>().unwrap(), "eth0".into()),
+        ];
+        for mut discovered in [expected.clone(), expected.iter().cloned().rev().collect()] {
+            discovered.push(discovered[0].clone());
+            assert_eq!(merge_cleanup_targets(&configured, discovered), expected);
+        }
     }
 
     #[test]

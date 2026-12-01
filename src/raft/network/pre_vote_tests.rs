@@ -103,10 +103,11 @@ async fn exchange(reply: PeerReply) -> Result<VoteResponse<TypeConfig>, RPCError
     let (observed_tx, observed_rx) = oneshot::channel();
     // Lifetime: serves one attempt; joined or cancelled before this helper returns.
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let (id, epoch, _) = read_handshake(&mut stream, 2, Some("network-test-secret"))
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = read_handshake(stream, 2, Some("network-test-secret"))
             .await
             .unwrap();
+        let (id, epoch) = (stream.peer.id, stream.peer.epoch);
         assert_eq!(id, 1);
         assert_eq!(epoch, Some(1));
         let body = read_framed_bounded(&mut stream, 65_536).await.unwrap();
@@ -373,10 +374,34 @@ impl Cluster {
                 )
             })
             .collect();
+        let voters = members
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
         rafts[0].initialize(members).await.unwrap();
         for raft in &rafts {
             raft.wait(Some(Duration::from_secs(3)))
                 .current_leader(crate::raft::types::test_replica(1), "initial leader")
+                .await
+                .unwrap();
+            // #58: a heartbeat can identify the leader before membership is applied.
+            raft.wait(Some(Duration::from_secs(3)))
+                .metrics(
+                    |metrics| {
+                        let membership = &metrics.committed_membership_config;
+                        membership
+                            .membership()
+                            .voter_ids()
+                            .collect::<std::collections::BTreeSet<_>>()
+                            == voters
+                            && membership.log_id().is_some_and(|log| {
+                                metrics
+                                    .last_applied
+                                    .is_some_and(|applied| applied.index >= log.index)
+                            })
+                    },
+                    "initial voter membership applied",
+                )
                 .await
                 .unwrap();
         }

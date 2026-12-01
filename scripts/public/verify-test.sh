@@ -75,21 +75,30 @@ EXPECTED_DEPLOY='Public manifest omits tracked deploy file: deploy/fixture/omitt
 EXPECTED_REFERENCED='Public manifest omits Cargo.toml-referenced file: docs/fixture-omitted.md'
 EXPECTED_SCENARIO='Public manifest omits tracked test file: tests/realcluster/scenarios/fixture-scenario.sh'
 EXPECTED_HELPER='Public manifest omits tracked test file: tests/realcluster/fixture-helper.sh'
-for revision in HEAD WORKTREE; do
-  if OUTPUT=$(cd "${FIXTURE_REPO}" && scripts/public/verify.sh "${revision}" 2>&1); then
-    echo "Expected ${revision} verification to reject omitted tracked files" >&2
-    exit 1
-  fi
-
-  for expected in "${EXPECTED_SOURCE}" "${EXPECTED_DEPLOY}" "${EXPECTED_REFERENCED}" \
-    "${EXPECTED_SCENARIO}" "${EXPECTED_HELPER}"; do
-    if ! printf '%s\n' "${OUTPUT}" | grep -F "${expected}" >/dev/null; then
-      printf '%s\n' "${OUTPUT}" >&2
-      echo "${revision} verification failed without the diagnostic: ${expected}" >&2
+expect_omissions() {
+  for revision in HEAD WORKTREE; do
+    if OUTPUT=$(cd "${FIXTURE_REPO}" && scripts/public/verify.sh "${revision}" 2>&1); then
+      echo "Expected ${revision} verification to reject omitted tracked files" >&2
       exit 1
     fi
+
+    for expected in "${EXPECTED_SOURCE}" "${EXPECTED_DEPLOY}" "${EXPECTED_REFERENCED}" \
+      "${EXPECTED_SCENARIO}" "${EXPECTED_HELPER}"; do
+      if ! printf '%s\n' "${OUTPUT}" | grep -F "${expected}" >/dev/null; then
+        printf '%s\n' "${OUTPUT}" >&2
+        echo "${revision} verification under LC_ALL=${LC_ALL:-unset} failed without the diagnostic: ${expected}" >&2
+        exit 1
+      fi
+    done
   done
-done
+}
+expect_omissions
+# A developer's UTF-8 collation must give the verdict CI's C locale gives.
+if locale -a 2>/dev/null | grep -qix 'en_US.utf8'; then
+  (export LC_ALL=en_US.UTF-8; expect_omissions)
+else
+  echo "Skipped the en_US.UTF-8 run: the locale is not installed"
+fi
 
 git -C "${FIXTURE_REPO}" ls-files src deploy tests docs/fixture-omitted.md \
   | while IFS= read -r path; do

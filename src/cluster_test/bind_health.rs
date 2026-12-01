@@ -85,6 +85,25 @@ async fn start_bind_fault_cluster(first_bind: std::io::Result<ExitStatus>) -> Bi
 }
 
 impl BindFaultCluster {
+    async fn prepare_standbys(&self) {
+        let budget = Duration::from_secs(5);
+        let reasserts =
+            usize::try_from(budget.as_millis() / crate::vip::RECONCILE_TICK.as_millis() + 1)
+                .unwrap();
+        self.locals[0].expect_bind_successes(("lo", self.addr, 32), reasserts);
+        for probe in &self.probes[1..] {
+            probe.set(true);
+        }
+        // #45: standby probes must be applied before measuring release handoff.
+        assert!(
+            advance_until(budget, async || self.locals[1..]
+                .iter()
+                .all(|local| local.ready_for_takeover()))
+            .await,
+            "standbys did not apply healthy proofs before the reassert"
+        );
+    }
+
     async fn wait_for_failed_bind_and_peer_takeover(&self) {
         let addr = self.addr;
         assert!(
@@ -173,18 +192,14 @@ async fn run_reassert_timeout(
     let result = run_bind_fault_case(Ok(ExitStatus::from_raw(0)), async |cluster| {
         let addr = cluster.addr;
         assert!(
-            advance_until(cluster.budget, async || !cluster.locals[0]
-                .bound_addrs()
-                .await
-                .is_empty())
+            advance_until(cluster.budget, async || cluster.locals[0]
+                .has_confirmed_binding(cluster.addr)
+                .await)
             .await,
             "node 0 did not complete its initial binding"
         );
-        for probe in &cluster.probes[1..] {
-            probe.set(true);
-        }
         // Healthy holders are sticky, so the peers only become eligible standbys.
-        tokio::time::advance(Duration::from_secs(5)).await;
+        cluster.prepare_standbys().await;
         assert!(!cluster.locals[0].bound_addrs().await.is_empty());
         // While a writer is unsettled every cleanup deletes again, once per reconcile tick.
         let cleanups = if unreaped_command { 6 } else { 1 };
@@ -276,17 +291,13 @@ async fn a_lost_vip_command_restarts_the_daemon_without_acknowledging_its_releas
     let mut fast_takeover = true;
     let result = run_bind_fault_case(Ok(ExitStatus::from_raw(0)), async |cluster| {
         assert!(
-            advance_until(cluster.budget, async || !cluster.locals[0]
-                .bound_addrs()
-                .await
-                .is_empty())
+            advance_until(cluster.budget, async || cluster.locals[0]
+                .has_confirmed_binding(cluster.addr)
+                .await)
             .await,
             "node 0 did not complete its initial binding"
         );
-        for probe in &cluster.probes[1..] {
-            probe.set(true);
-        }
-        tokio::time::advance(Duration::from_secs(5)).await;
+        cluster.prepare_standbys().await;
         // Scripted answers for a reassert that may run before the stop, and for the stop's cleanup.
         cluster.locals[0]
             .force_next_bind_result(("lo", cluster.addr, 32), Ok(ExitStatus::from_raw(0)))

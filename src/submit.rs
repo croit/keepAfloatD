@@ -212,7 +212,10 @@ pub async fn submit_request(
     .await
     .context("release submission exceeded its admission or submit deadline")?
 }
-async fn read_framed_bounded<R>(stream: &mut R, max_frame_bytes: u32) -> anyhow::Result<Vec<u8>>
+async fn read_framed_bounded<R>(
+    stream: &mut crate::auth::Connection<R>,
+    max_frame_bytes: u32,
+) -> anyhow::Result<Vec<u8>>
 where
     R: AsyncReadExt + Unpin,
 {
@@ -233,7 +236,7 @@ where
 }
 
 async fn write_submit_frame_with_timeout<W>(
-    stream: &mut W,
+    stream: &mut crate::auth::Connection<W>,
     body: &[u8],
     timeout: Duration,
 ) -> anyhow::Result<()>
@@ -246,18 +249,14 @@ where
         body.len(),
         SUBMIT_FRAME_MAX_BYTES
     );
-    let len = u32::try_from(body.len()).context("submit response length exceeds u32")?;
-    tokio::time::timeout(timeout, async {
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(body).await
-    })
-    .await
-    .context("submit response write timed out")??;
+    tokio::time::timeout(timeout, stream.write(body))
+        .await
+        .context("submit response write timed out")??;
     Ok(())
 }
 
 async fn read_submit_frame_with_timeout<R>(
-    stream: &mut R,
+    stream: &mut crate::auth::Connection<R>,
     timeout: Duration,
 ) -> anyhow::Result<Vec<u8>>
 where
@@ -364,18 +363,18 @@ async fn handle_one_submit(
     source_unauthenticated: UnauthenticatedConnection,
 ) -> anyhow::Result<()> {
     let local = *raft.node_id();
-    let authenticated = crate::auth::server_bound(
+    let mut sock = crate::auth::accept(
         sock,
         crate::auth::Peer::for_replica(local, None, true),
         cfg.cluster_secret.as_deref(),
         crate::auth::Listener::Submit,
     )
     .await?;
-    let peer = authenticated
+    let peer = sock
         .peer
         .replica()
         .context("submit peer has no exact boot identity")?;
-    let buf = read_submit_frame_with_timeout(sock, SUBMIT_READ_TIMEOUT).await?;
+    let buf = read_submit_frame_with_timeout(&mut sock, SUBMIT_READ_TIMEOUT).await?;
     let signed: crate::raft::admission::SignedAdmission<proof::ReleaseEnvelope> =
         serde_json::from_slice(&buf)?;
     signed.verify(
@@ -383,7 +382,7 @@ async fn handle_one_submit(
         proof::RELEASE_REQUEST_ROLE,
         peer,
         local,
-        authenticated.binding,
+        sock.binding,
     )?;
     let req = validate_and_extract(
         cfg,
@@ -429,11 +428,11 @@ async fn handle_one_submit(
             proof::RELEASE_RESPONSE_ROLE,
             local,
             peer,
-            authenticated.binding,
+            sock.binding,
             response,
         )?;
         let body = serde_json::to_vec(&signed)?;
-        write_submit_frame_with_timeout(sock, &body, SUBMIT_WRITE_TIMEOUT).await
+        write_submit_frame_with_timeout(&mut sock, &body, SUBMIT_WRITE_TIMEOUT).await
     })
     .await
     .context("submit exceeded its admission or write deadline")?
@@ -613,6 +612,7 @@ mod tests {
             leader_commit: None,
         })
         .await
+        .unwrap()
         .unwrap();
         let request = KafRequest::VipReleased {
             node_id: 1,
@@ -626,15 +626,19 @@ mod tests {
             use crate::raft::admission::SignedAdmission;
             let mut blocked_request = Some(blocked_request);
             for response in [Some(true), Some(false), None] {
-                let (mut socket, source) = listener.accept().await.unwrap();
-                let authenticated = crate::auth::server_bound(
-                    &mut socket,
+                let (socket, source) = listener.accept().await.unwrap();
+                let mut socket = crate::auth::accept(
+                    socket,
                     crate::auth::Peer::for_replica(test_replica(2), None, true),
                     Some("ordinary-release-secret"),
                     crate::auth::Listener::Submit,
                 )
                 .await
                 .unwrap();
+                let authenticated = crate::auth::AuthenticatedPeer {
+                    peer: socket.peer,
+                    binding: socket.binding,
+                };
                 assert_eq!(source.ip(), "127.248.0.2".parse::<IpAddr>().unwrap());
                 let body = read_framed_bounded(&mut socket, SUBMIT_FRAME_MAX_BYTES)
                     .await
@@ -679,7 +683,7 @@ mod tests {
                 } else {
                     blocked_request.take().unwrap().send(()).unwrap();
                     let mut discarded = Vec::new();
-                    tokio::io::AsyncReadExt::read_to_end(&mut socket, &mut discarded)
+                    tokio::io::AsyncReadExt::read_to_end(socket.test_raw_mut(), &mut discarded)
                         .await
                         .unwrap();
                 }
@@ -770,7 +774,8 @@ mod tests {
 
     #[tokio::test]
     async fn submit_rejects_frames_above_main_four_kib_limit() {
-        let mut encoded = &4097_u32.to_be_bytes()[..];
+        let bytes = 4097_u32.to_be_bytes();
+        let mut encoded = crate::auth::test_connection(bytes.as_slice(), false);
         let error = read_framed_bounded(&mut encoded, SUBMIT_FRAME_MAX_BYTES)
             .await
             .unwrap_err();
@@ -883,7 +888,8 @@ health:
             s.write_all(&1_000_000_u32.to_be_bytes()).await.unwrap();
             s.flush().await.unwrap();
         });
-        let (mut server, _) = listener.accept().await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = crate::auth::test_connection(server, false);
         let err = read_framed_bounded(&mut server, 64).await.unwrap_err();
         assert!(err.to_string().contains("max_frame_bytes"));
         client.await.unwrap();
@@ -893,47 +899,53 @@ health:
     async fn submit_frame_reader_preserves_partial_eof_and_oversize_errors() {
         let frame = [0, 0, 0, 3, b'a', b'b', b'c'];
         for end in 0..frame.len() {
-            let error = read_framed_bounded(&mut &frame[..end], 3)
-                .await
-                .unwrap_err();
+            let error =
+                read_framed_bounded(&mut crate::auth::test_connection(&frame[..end], false), 3)
+                    .await
+                    .unwrap_err();
             assert_eq!(
                 error.downcast_ref::<std::io::Error>().unwrap().kind(),
                 std::io::ErrorKind::UnexpectedEof,
                 "prefix {end}",
             );
         }
-        let mut oversized = &[0, 0, 0, 4, b'a'][..];
+        let mut oversized = crate::auth::test_connection(&[0, 0, 0, 4, b'a'][..], false);
         let error = read_framed_bounded(&mut oversized, 3).await.unwrap_err();
         assert_eq!(
             error.to_string(),
             "submit frame 4 bytes exceeds max_frame_bytes 3"
         );
         assert!(error.downcast_ref::<std::io::Error>().is_none());
-        assert_eq!(oversized, b"a");
+        assert_eq!(*oversized.test_raw(), b"a");
     }
 
     #[tokio::test]
     async fn submit_frame_reader_accepts_zero_and_exact_cap_without_reading_ahead() {
         for payload in [b"".as_slice(), b"abc".as_slice()] {
-            let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
-            bytes.extend_from_slice(payload);
+            let mut writer = crate::auth::test_connection(Vec::new(), true);
+            writer.write(payload).await.unwrap();
+            let mut bytes = writer.test_raw().clone();
             bytes.extend_from_slice(b"next");
-            let mut reader = bytes.as_slice();
+            let mut reader = crate::auth::test_connection(bytes.as_slice(), false);
             assert_eq!(read_framed_bounded(&mut reader, 3).await.unwrap(), payload);
-            assert_eq!(reader, b"next");
+            assert_eq!(*reader.test_raw(), b"next");
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn submit_frame_reader_uses_one_deadline_for_prefix_and_body() {
         use std::time::Duration;
-        let (mut writer, mut reader) = tokio::io::duplex(16);
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let mut reader = crate::auth::test_connection(reader, false);
         writer.write_all(&[0]).await.unwrap();
         let read = read_submit_frame_with_timeout(&mut reader, Duration::from_secs(5));
         tokio::pin!(read);
         assert!(futures::poll!(&mut read).is_pending());
         tokio::time::advance(Duration::from_secs(3)).await;
-        writer.write_all(&[0, 0, 3, b'a']).await.unwrap();
+        writer
+            .write_all(&[&3_u32.to_be_bytes()[1..], &0_u64.to_be_bytes(), b"a"].concat())
+            .await
+            .unwrap();
         assert!(futures::poll!(&mut read).is_pending());
         tokio::time::advance(Duration::from_secs(2)).await;
         assert_eq!(read.await.unwrap_err().to_string(), "submit read timed out");
@@ -944,15 +956,13 @@ health:
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = tokio::spawn(async move {
-            let mut s = TcpStream::connect(addr).await.unwrap();
+            let s = TcpStream::connect(addr).await.unwrap();
             let body = b"payload";
-            s.write_all(&(body.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            s.write_all(body).await.unwrap();
-            s.flush().await.unwrap();
+            let mut s = crate::auth::test_connection(s, true);
+            s.write(body).await.unwrap();
         });
-        let (mut server, _) = listener.accept().await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = crate::auth::test_connection(server, false);
         let got = read_framed_bounded(&mut server, 1024).await.unwrap();
         assert_eq!(got, b"payload");
         client.await.unwrap();
@@ -960,7 +970,8 @@ health:
 
     #[tokio::test]
     async fn submit_frame_cap_is_independent_of_the_raft_snapshot_cap() {
-        let (mut client, mut server) = tokio::io::duplex(16);
+        let (mut client, server) = tokio::io::duplex(16);
+        let mut server = crate::auth::test_connection(server, false);
         let claimed = SUBMIT_FRAME_MAX_BYTES + 1;
         let writer = tokio::spawn(async move {
             client.write_all(&claimed.to_be_bytes()).await.unwrap();
@@ -975,7 +986,8 @@ health:
 
     #[tokio::test]
     async fn submit_response_write_is_bounded() {
-        let (mut blocked_writer, _reader) = tokio::io::duplex(1);
+        let (blocked_writer, _reader) = tokio::io::duplex(1);
+        let mut blocked_writer = crate::auth::test_connection(blocked_writer, false);
         let err = write_submit_frame_with_timeout(
             &mut blocked_writer,
             b"response body larger than the duplex capacity",
@@ -988,7 +1000,8 @@ health:
 
     #[tokio::test]
     async fn stalled_submit_prefix_and_body_are_bounded() {
-        let (_silent_client, mut prefix_reader) = tokio::io::duplex(16);
+        let (_silent_client, prefix_reader) = tokio::io::duplex(16);
+        let mut prefix_reader = crate::auth::test_connection(prefix_reader, false);
         let prefix_error = read_submit_frame_with_timeout(
             &mut prefix_reader,
             std::time::Duration::from_millis(20),
@@ -997,11 +1010,12 @@ health:
         .unwrap_err();
         assert!(prefix_error.to_string().contains("timed out"));
 
-        let (mut partial_client, mut body_reader) = tokio::io::duplex(16);
+        let (mut partial_client, body_reader) = tokio::io::duplex(16);
         partial_client
-            .write_all(&1_u32.to_be_bytes())
+            .write_all(&[1_u32.to_be_bytes().as_slice(), &0_u64.to_be_bytes()].concat())
             .await
             .unwrap();
+        let mut body_reader = crate::auth::test_connection(body_reader, false);
         let body_error =
             read_submit_frame_with_timeout(&mut body_reader, std::time::Duration::from_millis(20))
                 .await

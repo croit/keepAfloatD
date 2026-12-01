@@ -34,7 +34,7 @@ impl RaftAuthorization {
         );
         let learner = membership
             .membership()
-            .learner_ids()
+            .non_write_voter_ids()
             .any(|id| id == plan.consumer);
         let membership_log = membership.log_id().as_ref();
         if learner || joint {

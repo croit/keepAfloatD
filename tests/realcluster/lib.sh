@@ -55,7 +55,19 @@ install_scenario_error_guard() {
 # ---------------------------------------------------------------------------
 # Run a command ON the mgmt node.
 mgmt_sh() {
-  timeout --foreground "${SSH_COMMAND_TIMEOUT:?}" ssh ${SSH_OPTS} -l root "${MGMT}" "$@"
+  case "${MGMT_LOCAL:-0}" in
+    0|1) ;;
+    *) printf 'MGMT_LOCAL must be 0 or 1.\n' >&2; return 2 ;;
+  esac
+  if [[ -n "${MGMT_CONTAINER:-}" ]]; then
+    local command="$*"
+    set -- "docker exec -i -- $(shell_quote "${MGMT_CONTAINER}") bash -c $(shell_quote "${command}")"
+  fi
+  if [[ "${MGMT_LOCAL:-0}" == 1 ]]; then
+    timeout --foreground "${SSH_COMMAND_TIMEOUT:?}" bash -c "$*"
+  else
+    timeout --foreground "${SSH_COMMAND_TIMEOUT:?}" ssh ${SSH_OPTS} -l root "${MGMT}" "$@"
+  fi
 }
 
 # Run a command ON a cluster node, proxied through the mgmt node.
@@ -136,12 +148,20 @@ REALCLUSTER_SECRET_CHANGED=0
 
 ensure_cluster_secret_on_node() {
   local ip="${1:?}" inst cfg current
+  case "${REALCLUSTER_SECRET_REPAIR:-1}" in
+    0|1) ;;
+    *) printf 'REALCLUSTER_SECRET_REPAIR must be 0 or 1.\n' >&2; return 2 ;;
+  esac
   [[ -n "${REALCLUSTER_SECRET}" ]] || return 1
   inst="$(instance_for_ip "${ip}")"; cfg="/etc/keepafloatd/config-${inst}.yaml"
   if ! current="$(node_sh "${ip}" "sed -n 's/^cluster_secret:[[:space:]]*\"\\(.*\\)\"/\\1/p' ${cfg}")"; then
     return 1
   fi
   [[ "${current}" == "${REALCLUSTER_SECRET}" ]] && return 0
+  if [[ "${REALCLUSTER_SECRET_REPAIR:-1}" == 0 ]]; then
+    fail "cluster_secret differs from the expected value; automatic repair is disabled"
+    return 1
+  fi
   node_sh "${ip}" "sed -i '/^cluster_secret:/d' ${cfg}; printf '\\ncluster_secret: \"${REALCLUSTER_SECRET}\"\\n' >> ${cfg}"
   REALCLUSTER_SECRET_CHANGED=1
 }
@@ -149,6 +169,11 @@ ensure_cluster_secret_on_node() {
 prepare_cluster_secret() {
   local ip current candidate=""
   REALCLUSTER_SECRET_CHANGED=0
+  case "${REALCLUSTER_SECRET_REPAIR:-1}" in
+    0) assert_cluster_secret_consistent || return 1 ;;
+    1) ;;
+    *) printf 'REALCLUSTER_SECRET_REPAIR must be 0 or 1.\n' >&2; return 2 ;;
+  esac
   if [[ -z "${REALCLUSTER_SECRET}" ]]; then
     for ip in "${NODE_IPS[@]}"; do
       if ! current="$(node_sh "${ip}" "sed -n 's/^cluster_secret:[[:space:]]*\"\\(.*\\)\"/\\1/p' /etc/keepafloatd/config-$(instance_for_ip "${ip}").yaml")"; then
@@ -268,6 +293,7 @@ replace_keepafloatd_binary() {  # replace_keepafloatd_binary <node> <node-local 
 # Crash scenarios need kernel orphans, so suppress supervision only while injecting the crash.
 crash_systemd_unit() (
   local unit="${1:?}" directory override original restored status owned=0 directory_owned=0 stopping=0
+  local main_pid invocation properties deadline
   directory="/run/systemd/system/${unit}.d"
   override="${directory}/zzzz-keepafloatd-test-crash.conf"
   original="$(systemctl show --property=Restart --property=ExecStopPost "${unit}")" || exit 1
@@ -311,8 +337,26 @@ crash_systemd_unit() (
   [[ "${restored}" == no ]] || exit 1
   restored="$(systemctl show --property=ExecStopPost --value "${unit}")" || exit 1
   [[ -z "${restored}" ]] || exit 1
+  main_pid="$(systemctl show --property=MainPID --value "${unit}")" || exit 1
+  [[ "${main_pid}" =~ ^[1-9][0-9]{0,9}$ ]] && (( main_pid > 1 )) || exit 1
+  invocation="$(systemctl show --property=InvocationID --value "${unit}")" || exit 1
+  [[ "${invocation}" =~ ^[a-f0-9]{32}$ ]] || exit 1
   stopping=1
-  systemctl kill --kill-who=all --signal=SIGKILL "${unit}" || exit 1
+  systemctl kill --kill-who=main --signal=SIGKILL "${unit}" || exit 1
+  deadline=$((SECONDS + 5))
+  while :; do
+    properties="$(systemctl show --property=MainPID --property=ExecMainPID \
+      --property=ExecMainCode --property=ExecMainStatus --property=InvocationID "${unit}")" || exit 1
+    grep -Fxq "InvocationID=${invocation}" <<< "${properties}" || exit 1
+    if grep -Fxq 'MainPID=0' <<< "${properties}" &&
+       grep -Fxq "ExecMainPID=${main_pid}" <<< "${properties}" &&
+       grep -Fxq 'ExecMainCode=2' <<< "${properties}" &&
+       grep -Fxq 'ExecMainStatus=9' <<< "${properties}"; then
+      break
+    fi
+    (( SECONDS < deadline )) || exit 1
+    sleep 0.05 || exit 1
+  done
   systemctl stop "${unit}" || exit 1
   stopping=0
   ! systemctl is-active --quiet "${unit}" || exit 1
@@ -1446,7 +1490,7 @@ wait_for_live_service_without() {
 }
 
 # ---------------------------------------------------------------------------
-# S3 through a VIP (real RGW data path). Uses s3cmd on the mgmt node, path-style, no-ssl.
+# S3 through a VIP (real RGW data path), using the selected s3cmd context.
 # ---------------------------------------------------------------------------
 ensure_s3_credentials() {
   [[ -n "${S3_ACCESS}" && -n "${S3_SECRET}" ]] && return 0
@@ -1458,12 +1502,34 @@ ensure_s3_credentials() {
 
 shell_quote() { printf '%q' "${1-}"; }
 
+_s3_build_command() {
+  local output_name="${1:?}" endpoint="${2:?}" port="${S3_PORT:-}" transport auth
+  if [[ -n "${port}" ]]; then
+    if [[ ! "${port}" =~ ^[0-9]{1,5}$ ]] || (( 10#${port} < 1 || 10#${port} > 65535 )); then
+      printf 'S3_PORT must be between 1 and 65535.\n' >&2
+      return 2
+    fi
+    endpoint+=":$((10#${port}))"
+  fi
+  case "${S3_HTTPS:-0}" in
+    0) transport=--no-ssl ;;
+    1) transport='--ssl --no-check-certificate' ;;
+    *) printf 'S3_HTTPS must be 0 or 1.\n' >&2; return 2 ;;
+  esac
+  if [[ -n "${S3_CONFIG_FILE:-}" ]]; then
+    auth="--config=$(shell_quote "${S3_CONFIG_FILE}")"
+  else
+    ensure_s3_credentials || return 1
+    auth="--access_key=$(shell_quote "${S3_ACCESS}") --secret_key=$(shell_quote "${S3_SECRET}")"
+  fi
+  printf -v "${output_name}" 's3cmd %s --host=%s --host-bucket=%s %s' \
+    "${auth}" "$(shell_quote "${endpoint}")" "$(shell_quote "${endpoint}")" "${transport}"
+}
+
 _s3() {  # _s3 <vip> <s3cmd-args...>
-  local vip="${1:?}"; shift
-  ensure_s3_credentials || return 1
-  local access secret
-  access="$(shell_quote "${S3_ACCESS}")"; secret="$(shell_quote "${S3_SECRET}")"
-  mgmt_sh "s3cmd --access_key=${access} --secret_key=${secret} --host=${vip} --host-bucket=${vip} --no-ssl $*"
+  local vip="${1:?}" command; shift
+  _s3_build_command command "${vip}" || return
+  MGMT_CONTAINER="${S3_MGMT_CONTAINER-${MGMT_CONTAINER:-}}" mgmt_sh "${command} $*"
 }
 s3_ensure_bucket() {
   local vip="${1:?}"
@@ -1471,11 +1537,11 @@ s3_ensure_bucket() {
   _s3 "${vip}" "mb s3://${S3_BUCKET}" >/dev/null 2>&1
 }
 s3_put() {  # s3_put <vip> <content>
-  local vip="${1:?}" content="${2:?}"
-  ensure_s3_credentials || return 1
-  local access secret body
-  access="$(shell_quote "${S3_ACCESS}")"; secret="$(shell_quote "${S3_SECRET}")"; body="$(shell_quote "${content}")"
-  mgmt_sh "printf '%s' ${body} > /tmp/kafd-s3-put.txt && s3cmd --access_key=${access} --secret_key=${secret} --host=${vip} --host-bucket=${vip} --no-ssl put /tmp/kafd-s3-put.txt s3://${S3_BUCKET}/obj >/dev/null 2>&1"
+  local vip="${1:?}" content="${2:?}" command body
+  _s3_build_command command "${vip}" || return
+  body="$(shell_quote "${content}")"
+  MGMT_CONTAINER="${S3_MGMT_CONTAINER-${MGMT_CONTAINER:-}}" mgmt_sh \
+    "printf '%s' ${body} > /tmp/kafd-s3-put.txt && ${command} put /tmp/kafd-s3-put.txt s3://${S3_BUCKET}/obj >/dev/null 2>&1"
 }
 s3_get() {  # s3_get <vip> -> prints object content
   local vip="${1:?}"

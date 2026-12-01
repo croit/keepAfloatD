@@ -9,6 +9,10 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Output};
 use tokio::process::Command;
 
+pub(super) type HealthObservation = (
+    std::sync::Arc<crate::health::LocalHealth>,
+    std::sync::Arc<crate::consensus_freshness::ConsensusFreshness>,
+);
 pub(crate) type Target<'a> = (&'a str, IpAddr, u8);
 pub(super) type BindResultHook = Box<dyn FnOnce(&Option<anyhow::Result<Option<bool>>>) + Send>;
 
@@ -36,6 +40,40 @@ impl Drop for UnreapedCommand {
 }
 
 impl LocalVip {
+    pub(crate) async fn has_confirmed_binding(&self, address: IpAddr) -> bool {
+        self.is_confirmed_bound(address).await
+    }
+
+    pub(crate) fn expect_bind_successes(&self, target: Target<'_>, count: usize) {
+        let marker = command(marker_route_replace_arguments(
+            target.1,
+            self.ownership_marker.protocol(),
+        ));
+        let address = command(bind_command_arguments(target.1, target.2, target.0));
+        for _ in 0..count {
+            self.commands
+                .expect_status(&marker, IP_COMMAND_TIMEOUT, Ok(ExitStatus::from_raw(0)));
+            self.commands
+                .expect_status(&address, IP_COMMAND_TIMEOUT, Ok(ExitStatus::from_raw(0)));
+        }
+    }
+
+    pub(super) fn observe_health(
+        &self,
+        health: std::sync::Arc<crate::health::LocalHealth>,
+        freshness: std::sync::Arc<crate::consensus_freshness::ConsensusFreshness>,
+    ) {
+        *self.health_observation.lock().unwrap() = Some((health, freshness));
+    }
+
+    pub(crate) fn ready_for_takeover(&self) -> bool {
+        self.health_observation
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(health, freshness)| health.is_healthy() && freshness.is_fresh())
+    }
+
     pub(crate) fn on_next_unbind(&self, hook: impl FnOnce() + Send + 'static) {
         *self.next_unbind_hook.lock().unwrap() = Some(Box::new(hook));
     }
@@ -279,4 +317,45 @@ impl LocalVip {
         );
         self.commands.pause_next(&command, IP_COMMAND_TIMEOUT, true)
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observed_readiness_tracks_live_health_proof_expiry_and_faults() {
+    use crate::consensus_freshness::ConsensusFreshness;
+    use crate::health::{BindFault, LocalHealth};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let local = LocalVip::new(true);
+    assert!(!local.ready_for_takeover());
+    let health = Arc::new(LocalHealth::new(false));
+    let freshness = Arc::new(ConsensusFreshness::new(Duration::from_secs(1)));
+    local.observe_health(health.clone(), freshness.clone());
+    assert!(!local.ready_for_takeover());
+    health.observe_probe(true);
+    assert!(!local.ready_for_takeover());
+    freshness.record_success(tokio::time::Instant::now());
+    assert!(local.ready_for_takeover());
+    health.observe_probe(false);
+    assert!(!local.ready_for_takeover());
+    health.observe_probe(true);
+    assert!(local.ready_for_takeover());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!local.ready_for_takeover());
+    freshness.record_success(tokio::time::Instant::now());
+    assert!(local.ready_for_takeover());
+    health.fail_binding(BindFault::Failed);
+    assert!(!local.ready_for_takeover());
+}
+
+#[tokio::test]
+async fn scripted_successes_cover_only_the_expected_complete_binds() {
+    let local = LocalVip::new(false);
+    let address = "192.0.2.99".parse().unwrap();
+    local.expect_bind_successes(("lo", address, 32), 2);
+    assert!(!local.has_confirmed_binding(address).await);
+    for _ in 0..2 {
+        local.bind("lo", address, 32).await.unwrap();
+        assert!(local.has_confirmed_binding(address).await);
+    }
+    local.commands.assert_finished();
 }

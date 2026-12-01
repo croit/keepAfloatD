@@ -6,8 +6,11 @@ use super::super::probe::{
 use super::super::types::FailoverSemantics;
 use super::authorization::ReplicaId;
 use super::request::{Operation, decode_payload, encode};
+use crate::auth::Connection;
 use crate::config::{ClusterConfigFingerprint, Config};
-use crate::connection_admission::{FrameByteBudget, FrameBytePermit, connect_from_advertised};
+#[cfg(test)]
+use crate::connection_admission::FrameByteBudget;
+use crate::connection_admission::{FrameBytePermit, connect_from_advertised};
 use anyhow::Context;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -27,23 +30,23 @@ const OUTBOUND_PREFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// response queued for the next RPC. Clear the slot on every incomplete/error path, including
 /// async cancellation; only a fully decoded response may retain the stream.
 pub(super) struct InFlightRpcStream<'a> {
-    slot: MutexGuard<'a, Option<TcpStream>>,
+    slot: MutexGuard<'a, Option<Connection<TcpStream>>>,
     retain: bool,
 }
 
 impl<'a> InFlightRpcStream<'a> {
-    pub(super) fn new(slot: MutexGuard<'a, Option<TcpStream>>) -> Self {
+    pub(super) fn new(slot: MutexGuard<'a, Option<Connection<TcpStream>>>) -> Self {
         Self {
             slot,
             retain: false,
         }
     }
 
-    pub(super) fn stream_mut(&mut self) -> Option<&mut TcpStream> {
+    pub(super) fn stream_mut(&mut self) -> Option<&mut Connection<TcpStream>> {
         self.slot.as_mut()
     }
 
-    pub(super) fn replace(&mut self, stream: Option<TcpStream>) {
+    pub(super) fn replace(&mut self, stream: Option<Connection<TcpStream>>) {
         *self.slot = stream;
     }
 
@@ -62,7 +65,7 @@ impl Drop for InFlightRpcStream<'_> {
 
 /// Read a length-prefixed JSON frame, refusing oversized payloads before allocating.
 pub(super) async fn read_framed_bounded<R: AsyncReadExt + Unpin>(
-    stream: &mut R,
+    stream: &mut Connection<R>,
     max_frame_bytes: u32,
 ) -> std::io::Result<Vec<u8>> {
     let (bytes, ()) = crate::frame::read(stream, max_frame_bytes, |_| Ok(()))
@@ -77,6 +80,15 @@ pub(super) struct BudgetedFrame {
     _permit: FrameBytePermit,
 }
 
+impl BudgetedFrame {
+    pub(super) fn new(bytes: Vec<u8>, permit: FrameBytePermit) -> Self {
+        Self {
+            bytes,
+            _permit: permit,
+        }
+    }
+}
+
 impl AsRef<[u8]> for BudgetedFrame {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
@@ -84,17 +96,18 @@ impl AsRef<[u8]> for BudgetedFrame {
 }
 
 /// One deadline covers the complete frame, including a trickled length prefix (#26).
+#[cfg(test)]
 pub(super) async fn read_framed_bounded_with_timeout_and_budget<R: AsyncReadExt + Unpin>(
-    stream: &mut R,
+    stream: &mut Connection<R>,
     max_frame_bytes: u32,
     frame_timeout: std::time::Duration,
     budget: &FrameByteBudget,
 ) -> std::io::Result<BudgetedFrame> {
     tokio::time::timeout(frame_timeout, async {
-        let (bytes, permit) =
-            crate::frame::read(stream, max_frame_bytes, |length| budget.try_reserve(length))
-                .await
-                .map_err(crate::frame::ReadError::into_io)?;
+        let (bytes, permit) = stream
+            .read(max_frame_bytes, |length| budget.try_reserve(length))
+            .await
+            .map_err(crate::frame::ReadError::into_io)?;
         Ok(BudgetedFrame {
             bytes,
             _permit: permit,
@@ -104,6 +117,7 @@ pub(super) async fn read_framed_bounded_with_timeout_and_budget<R: AsyncReadExt 
     .map_err(|_| frame_read_timeout_error(frame_timeout))?
 }
 
+#[cfg(test)]
 fn frame_read_timeout_error(frame_timeout: std::time::Duration) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
@@ -118,78 +132,34 @@ fn frame_read_timeout_error(frame_timeout: std::time::Duration) -> std::io::Erro
 /// misread the delayed JSON body as the next frame length. Building one contiguous buffer keeps
 /// the small response frames used by Raft on a single `write_all` path during rolling upgrades.
 pub(super) async fn write_framed<W: AsyncWriteExt + Unpin>(
-    stream: &mut W,
+    stream: &mut Connection<W>,
     payload: &[u8],
 ) -> std::io::Result<()> {
-    let frame = encode_frame(payload)?;
-    stream.write_all(&frame).await
+    stream.write(payload).await
 }
 
-fn encode_frame(payload: &[u8]) -> std::io::Result<Vec<u8>> {
-    let length = u32::try_from(payload.len()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "frame payload exceeds the u32 wire length",
-        )
-    })?;
-    let capacity = payload.len().checked_add(4).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame length overflow")
-    })?;
-    let mut frame = Vec::with_capacity(capacity);
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(payload);
-    Ok(frame)
-}
-
-fn require_complete_frame_write(written: usize, expected: usize) -> std::io::Result<()> {
-    if written == expected {
-        return Ok(());
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WriteZero,
-        format!(
-            "single framed write accepted only {written} of {expected} bytes; dropping the stream"
-        ),
-    ))
-}
-
-/// Attempt a complete frame in one nonblocking TCP write or fail the connection.
-///
-/// A legacy reader can retain its stream if OpenRaft cancels an in-flight request. Continuing a
-/// short write after an await would then let that reader mistake the delayed JSON body for the next
-/// frame length. This helper never continues a short write: it returns an error so the inbound task
-/// closes the stream. A short write may already have sent a prefix, but the connection close keeps
-/// it from being reused. `WouldBlock` is safe to retry because it writes no bytes.
+/// Check permission immediately before one nonblocking write; a short write closes the channel.
 pub(super) async fn write_framed_tcp_checked<F>(
-    stream: &TcpStream,
+    stream: &mut Connection<TcpStream>,
     payload: &[u8],
     check: impl Fn() -> F,
 ) -> std::io::Result<()>
 where
     F: std::future::Future<Output = std::io::Result<()>>,
 {
-    let frame = encode_frame(payload)?;
-    loop {
-        stream.writable().await?;
-        check().await?;
-        match stream.try_write(&frame) {
-            Ok(written) => return require_complete_frame_write(written, frame.len()),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    stream.write_checked(payload, check).await
 }
 
 /// Authenticate both peers before sending any status or Raft frame.
 pub(super) async fn write_handshake<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
+    stream: S,
     node_id: u64,
     target_id: u64,
     secret: Option<&str>,
     epoch: Option<u128>,
     advertises_v2: bool,
-) -> std::io::Result<crate::auth::Peer> {
-    crate::auth::client(
+) -> std::io::Result<Connection<S>> {
+    crate::auth::connect(
         stream,
         crate::auth::Peer::new(node_id, epoch, advertises_v2),
         target_id,
@@ -202,14 +172,14 @@ pub(super) async fn write_handshake<S: tokio::io::AsyncRead + tokio::io::AsyncWr
 pub(super) async fn write_replica_handshake<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 >(
-    stream: &mut S,
+    stream: S,
     local: ReplicaId,
     target: u64,
     secret: Option<&str>,
     epoch: Option<u128>,
     advertises_v2: bool,
-) -> std::io::Result<ReplicaId> {
-    let peer = crate::auth::client(
+) -> std::io::Result<Connection<S>> {
+    let stream = crate::auth::connect(
         stream,
         crate::auth::Peer::for_replica(local, epoch, advertises_v2),
         target,
@@ -217,28 +187,28 @@ pub(super) async fn write_replica_handshake<
         crate::auth::Listener::Raft,
     )
     .await?;
-    peer.replica().ok_or_else(|| {
+    stream.peer.replica().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "Raft peer omitted its boot identity",
         )
-    })
+    })?;
+    Ok(stream)
 }
 
 #[cfg(test)]
 pub(super) async fn read_handshake<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
+    stream: S,
     node_id: u64,
     secret: Option<&str>,
-) -> std::io::Result<(u64, Option<u128>, bool)> {
-    let peer = crate::auth::server(
+) -> std::io::Result<Connection<S>> {
+    crate::auth::accept(
         stream,
         crate::auth::Peer::for_replica(crate::raft::types::test_replica(node_id), None, true),
         secret,
         crate::auth::Listener::Raft,
     )
-    .await?;
-    Ok((peer.id, peer.epoch, peer.supports_v2))
+    .await
 }
 
 /// Allow blank peers to join, but fence two different concrete cluster incarnations.
@@ -272,7 +242,7 @@ pub(super) async fn connect_with_handshake(
     config_fingerprint: ClusterConfigFingerprint,
     config_identity_enforced: bool,
     local_replica: ReplicaId,
-) -> anyhow::Result<(TcpStream, bool, ReplicaId)> {
+) -> anyhow::Result<(Connection<TcpStream>, bool, ReplicaId)> {
     let (stream, response, remote_replica) = connect_with_preflight(
         address,
         cfg,
@@ -299,13 +269,13 @@ pub(super) async fn connect_with_preflight(
     config_fingerprint: ClusterConfigFingerprint,
     config_identity_enforced: bool,
     local_replica: ReplicaId,
-) -> anyhow::Result<(TcpStream, ClusterStatusResponse, ReplicaId)> {
+) -> anyhow::Result<(Connection<TcpStream>, ClusterStatusResponse, ReplicaId)> {
     let io = async {
-        let mut stream = connect_from_advertised(&cfg.raft_listen, address)
+        let stream = connect_from_advertised(&cfg.raft_listen, address)
             .await
             .with_context(|| format!("raft connect {address}"))?;
-        let remote_replica = write_replica_handshake(
-            &mut stream,
+        let mut stream = write_replica_handshake(
+            stream,
             local_replica,
             cfg.peers
                 .iter()
@@ -318,6 +288,10 @@ pub(super) async fn connect_with_preflight(
         )
         .await
         .context("raft handshake write")?;
+        let remote_replica = stream
+            .peer
+            .replica()
+            .context("Raft peer omitted its boot identity")?;
 
         // Preflight checks configuration identity before the connection can carry a Raft RPC.
         let request = encode(
@@ -473,8 +447,8 @@ mod tests {
 
         // Lifetime: answers exactly one handshake preflight and is joined before return.
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            read_handshake(&mut stream, 2, Some("wire-test-secret"))
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = read_handshake(stream, 2, Some("wire-test-secret"))
                 .await
                 .unwrap();
             let request = read_framed_bounded(&mut stream, 64 * 1024).await.unwrap();
@@ -490,11 +464,7 @@ mod tests {
                 },
             )
             .unwrap();
-            stream
-                .write_all(&(response.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            stream.write_all(&response).await.unwrap();
+            stream.write(&response).await.unwrap();
         });
 
         let result = connect_with_handshake(
@@ -531,14 +501,19 @@ mod tests {
                     read_handshake(&mut b, 2, Some("test-key"))
                 );
                 sent.unwrap();
-                assert_eq!(received.unwrap(), (42, epoch, supports));
+                let peer = received.unwrap().peer;
+                assert_eq!(
+                    (peer.id, peer.epoch, peer.supports_v2),
+                    (42, epoch, supports)
+                );
             }
         }
     }
 
     #[tokio::test]
     async fn authenticated_frame_body_read_is_bounded_after_its_prefix() {
-        let (mut client, mut server) = tokio::io::duplex(16);
+        let (mut client, server) = tokio::io::duplex(16);
+        let mut server = crate::auth::test_connection(server, false);
         client.write_all(&8_u32.to_be_bytes()).await.unwrap();
 
         let error = read_framed_bounded_with_timeout_and_budget(
@@ -554,8 +529,9 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_frame_byte_budget_sheds_before_allocation_and_recovers() {
-        let budget = crate::connection_admission::FrameByteBudget::new(8);
-        let (mut first_client, mut first_server) = tokio::io::duplex(16);
+        let budget = crate::connection_admission::FrameByteBudget::new(48);
+        let (mut first_client, first_server) = tokio::io::duplex(16);
+        let mut first_server = crate::auth::test_connection(first_server, false);
         first_client.write_all(&8_u32.to_be_bytes()).await.unwrap();
         let first_budget = budget.clone();
         let first = tokio::spawn(async move {
@@ -571,7 +547,8 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        let (mut rejected_client, mut rejected_server) = tokio::io::duplex(16);
+        let (mut rejected_client, rejected_server) = tokio::io::duplex(16);
+        let mut rejected_server = crate::auth::test_connection(rejected_server, false);
         rejected_client
             .write_all(&1_u32.to_be_bytes())
             .await
@@ -588,14 +565,12 @@ mod tests {
 
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
-        assert_eq!(budget.available_bytes(), 8);
+        assert_eq!(budget.available_bytes(), 48);
 
-        let (mut recovered_client, mut recovered_server) = tokio::io::duplex(16);
-        recovered_client
-            .write_all(&1_u32.to_be_bytes())
-            .await
-            .unwrap();
-        recovered_client.write_all(b"x").await.unwrap();
+        let (recovered_client, recovered_server) = tokio::io::duplex(64);
+        let mut recovered_server = crate::auth::test_connection(recovered_server, false);
+        let mut recovered_client = crate::auth::test_connection(recovered_client, true);
+        recovered_client.write(b"x").await.unwrap();
         let frame = read_framed_bounded_with_timeout_and_budget(
             &mut recovered_server,
             64,
@@ -700,15 +675,16 @@ mod tests {
         };
 
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let handshake = crate::auth::server(
-                &mut stream,
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = crate::auth::accept(
+                stream,
                 crate::auth::Peer::new(2, None, true),
                 Some("wire-test-secret"),
                 crate::auth::Listener::Raft,
             )
             .await
             .unwrap();
+            let handshake = stream.peer;
             assert_eq!(handshake.id, 1);
             tokio::time::sleep(Duration::from_secs(1)).await;
         });
@@ -740,16 +716,16 @@ mod tests {
         let _ = server.await;
     }
 
-    fn framed(payload: &[u8]) -> Vec<u8> {
-        let mut buf = (payload.len() as u32).to_be_bytes().to_vec();
-        buf.extend_from_slice(payload);
-        buf
+    async fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut sender = crate::auth::test_connection(Vec::new(), true);
+        sender.write(payload).await.unwrap();
+        sender.test_raw().clone()
     }
 
     #[tokio::test]
     async fn read_framed_bounded_roundtrips_exact_payload() {
-        let frame = framed(b"hello frame");
-        let mut reader: &[u8] = &frame;
+        let frame = framed(b"hello frame").await;
+        let mut reader = crate::auth::test_connection(&frame[..], false);
         assert_eq!(
             read_framed_bounded(&mut reader, 1024).await.unwrap(),
             b"hello frame"
@@ -758,18 +734,10 @@ mod tests {
 
     #[tokio::test]
     async fn write_framed_emits_one_contiguous_frame() {
-        let mut writer = RecordingWriter::default();
+        let mut writer = crate::auth::test_connection(RecordingWriter::default(), true);
         write_framed(&mut writer, b"\"Success\"").await.unwrap();
 
-        assert_eq!(writer.writes, vec![framed(b"\"Success\"")]);
-    }
-
-    #[test]
-    fn single_tcp_frame_write_accepts_only_the_complete_frame() {
-        require_complete_frame_write(13, 13).unwrap();
-
-        let err = require_complete_frame_write(4, 13).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(writer.test_raw().writes, vec![framed(b"\"Success\"").await]);
     }
 
     #[tokio::test]
@@ -777,10 +745,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let client = tokio::spawn(async move { TcpStream::connect(address).await.unwrap() });
-        let (mut server, _) = listener.accept().await.unwrap();
-        let client = client.await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut client = crate::auth::test_connection(client.await.unwrap(), true);
+        let mut server = crate::auth::test_connection(server, false);
 
-        write_framed_tcp_checked(&client, b"\"Success\"", || async { Ok(()) })
+        write_framed_tcp_checked(&mut client, b"\"Success\"", || async { Ok(()) })
             .await
             .unwrap();
 
@@ -797,9 +766,10 @@ mod tests {
             .await
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
+        let mut client = crate::auth::test_connection(client, true);
         let allowed = tokio::sync::RwLock::new(true);
         let mut writer = allowed.write().await;
-        let send = write_framed_tcp_checked(&client, b"response", || async {
+        let send = write_framed_tcp_checked(&mut client, b"response", || async {
             if *allowed.read().await {
                 Ok(())
             } else {
@@ -826,7 +796,7 @@ mod tests {
     #[tokio::test]
     async fn read_framed_bounded_rejects_oversize_length_before_allocating() {
         let header = 1_000_000_u32.to_be_bytes();
-        let mut reader: &[u8] = &header;
+        let mut reader = crate::auth::test_connection(&header[..], false);
         let err = read_framed_bounded(&mut reader, 64).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
@@ -834,9 +804,12 @@ mod tests {
     #[tokio::test]
     async fn status_response_cap_rejects_a_raft_sized_length_prefix() {
         let advertised = (STATUS_FRAME_MAX_BYTES + 1).to_be_bytes();
-        let err = read_framed_bounded(&mut &advertised[..], STATUS_FRAME_MAX_BYTES)
-            .await
-            .unwrap_err();
+        let err = read_framed_bounded(
+            &mut crate::auth::test_connection(&advertised[..], false),
+            STATUS_FRAME_MAX_BYTES,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
@@ -845,7 +818,9 @@ mod tests {
     async fn read_framed_bounded_errors_on_truncated_body() {
         let mut buf = 5_u32.to_be_bytes().to_vec();
         buf.extend_from_slice(b"ab");
-        let err = read_framed_bounded(&mut &buf[..], 1024).await.unwrap_err();
+        let err = read_framed_bounded(&mut crate::auth::test_connection(&buf[..], false), 1024)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

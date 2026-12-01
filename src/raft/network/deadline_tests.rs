@@ -66,8 +66,9 @@ async fn pre_vote_deadline_includes_waiting_for_state() {
 
 #[tokio::test(start_paused = true)]
 async fn idle_authenticated_frame_read_expires() {
-    let (_client, mut server) = tokio::io::duplex(16);
-    let budget = FrameByteBudget::new(64);
+    let (_client, server) = tokio::io::duplex(16);
+    let mut server = crate::auth::test_connection(server, false);
+    let budget = FrameByteBudget::new(104);
     let read = read_framed_bounded_with_timeout_and_budget(
         &mut server,
         64,
@@ -85,9 +86,10 @@ async fn idle_authenticated_frame_read_expires() {
 }
 
 async fn assert_shared_frame_deadline(finish_prefix: bool) {
-    let (mut client, mut server) = tokio::io::duplex(16);
+    let (mut client, server) = tokio::io::duplex(16);
     client.write_all(&[0]).await.unwrap();
-    let budget = FrameByteBudget::new(64);
+    let mut server = crate::auth::test_connection(server, false);
+    let budget = FrameByteBudget::new(104);
     let read = read_framed_bounded_with_timeout_and_budget(
         &mut server,
         64,
@@ -97,12 +99,9 @@ async fn assert_shared_frame_deadline(finish_prefix: bool) {
     tokio::pin!(read);
     assert!(futures::poll!(&mut read).is_pending());
     tokio::time::advance(Duration::from_secs(3)).await;
+    let remainder = [&8_u32.to_be_bytes()[1..], &0_u64.to_be_bytes(), b"a"].concat();
     client
-        .write_all(if finish_prefix {
-            &[0, 0, 8, 1][..]
-        } else {
-            &[0][..]
-        })
+        .write_all(if finish_prefix { &remainder } else { &[0][..] })
         .await
         .unwrap();
     assert!(futures::poll!(&mut read).is_pending());
@@ -114,7 +113,7 @@ async fn assert_shared_frame_deadline(finish_prefix: bool) {
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(
         budget.available_bytes(),
-        64,
+        104,
         "timeout leaked frame-byte permits"
     );
 }
@@ -196,10 +195,10 @@ impl Fixture {
         }
     }
 
-    async fn connect(&self) -> TcpStream {
-        let mut stream = TcpStream::connect(self.address).await.unwrap();
-        super::wire::write_replica_handshake(
-            &mut stream,
+    async fn connect(&self) -> crate::auth::Connection<TcpStream> {
+        let stream = TcpStream::connect(self.address).await.unwrap();
+        let mut stream = super::wire::write_replica_handshake(
+            stream,
             crate::raft::types::test_replica(1),
             1,
             Some("network-test-secret"),
@@ -281,7 +280,7 @@ async fn accepted_raft_stream_remains_usable_during_accept_backoff() {
     .await
     .expect("accept backoff blocked an established Raft stream");
     fixture.stop().await;
-    assert_closed(&mut established).await;
+    assert_closed(established.test_raw_mut()).await;
 }
 
 #[tokio::test]
@@ -342,18 +341,18 @@ async fn fixture_adopts_bound_listener_and_closes_accepted_streams_on_shutdown()
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     // Establish before construction: closing and rebinding cannot preserve this queued stream.
-    let mut stream = TcpStream::connect(address).await.unwrap();
+    let stream = TcpStream::connect(address).await.unwrap();
     let fixture = Fixture::from_listener(250, listener).await;
     assert_eq!(fixture.address, address);
-    write_handshake(&mut stream, 1, 1, Some("network-test-secret"), None, false)
+    let mut stream = write_handshake(stream, 1, 1, Some("network-test-secret"), None, false)
         .await
         .unwrap();
     status(&mut stream).await;
     fixture.stop().await;
-    assert_closed(&mut stream).await;
+    assert_closed(stream.test_raw_mut()).await;
 }
 
-async fn status(stream: &mut TcpStream) {
+async fn status(stream: &mut crate::auth::Connection<TcpStream>) {
     let body = encode(
         Operation::Status,
         &ClusterStatusRequest {
@@ -372,7 +371,7 @@ async fn status(stream: &mut TcpStream) {
     let _: ClusterStatusResponse = decode_payload(&response, Operation::Status).unwrap();
 }
 
-async fn assert_closed(stream: &mut TcpStream) {
+async fn assert_closed<S: AsyncReadExt + Unpin>(stream: &mut S) {
     let mut byte = [0];
     let result = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut byte))
         .await
@@ -386,18 +385,11 @@ async fn assert_closed(stream: &mut TcpStream) {
 #[tokio::test]
 async fn unknown_peer_handshake_is_rejected_without_poisoning_admission() {
     let fixture = Fixture::new(250).await;
-    let mut stream = TcpStream::connect(fixture.address).await.unwrap();
-    write_handshake(
-        &mut stream,
-        999,
-        1,
-        Some("network-test-secret"),
-        None,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_closed(&mut stream).await;
+    let stream = TcpStream::connect(fixture.address).await.unwrap();
+    let mut stream = write_handshake(stream, 999, 1, Some("network-test-secret"), None, false)
+        .await
+        .unwrap();
+    assert_closed(stream.test_raw_mut()).await;
     let mut recovered = fixture.connect().await;
     status(&mut recovered).await;
     fixture.stop().await;
@@ -450,17 +442,17 @@ async fn expired_authenticated_connections_release_admission_slots() {
     for _ in 0..8 {
         clients.push(fixture.connect().await);
     }
-    let mut excess = TcpStream::connect(fixture.address).await.unwrap();
-    write_handshake(&mut excess, 1, 1, Some("network-test-secret"), None, false)
+    let excess = TcpStream::connect(fixture.address).await.unwrap();
+    let mut excess = write_handshake(excess, 1, 1, Some("network-test-secret"), None, false)
         .await
         .unwrap();
-    assert_closed(&mut excess).await;
+    assert_closed(excess.test_raw_mut()).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(6)).await;
     // TCP EOF is delivered by the OS reactor, not virtual time. Resume before observing it.
     tokio::time::resume();
     for client in &mut clients {
-        assert_closed(client).await;
+        assert_closed(client.test_raw_mut()).await;
     }
     let mut recovered = fixture.connect().await;
     status(&mut recovered).await;
@@ -478,7 +470,7 @@ async fn idle_deadline_tracks_slow_heartbeats_without_disabling_expiry() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(13)).await;
     tokio::time::resume();
-    assert_closed(&mut stream).await;
+    assert_closed(stream.test_raw_mut()).await;
     fixture.stop().await;
 }
 
@@ -486,10 +478,12 @@ async fn idle_deadline_tracks_slow_heartbeats_without_disabling_expiry() {
 async fn blocked_state_acquisition_expires_and_releases_frame_bytes() {
     let fixture = Fixture::new(250).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+    let client = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
     let (server, _) = listener.accept().await.unwrap();
+    let mut client = crate::auth::test_connection(client, true);
+    let server = crate::auth::test_connection(server, false);
     let state = fixture.network.state_ref.clone();
     let guard = state.write().await;
     let budget = FrameByteBudget::new(65_536);
@@ -557,10 +551,12 @@ async fn blocked_state_acquisition_expires_and_releases_frame_bytes() {
 async fn legacy_response_budget_includes_waiting_for_state() {
     let fixture = Fixture::new(250).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+    let client = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
     let (server, _) = listener.accept().await.unwrap();
+    let mut client = crate::auth::test_connection(client, true);
+    let server = crate::auth::test_connection(server, false);
     let state = fixture.network.state_ref.clone();
     let guard = state.write().await;
     let budget = FrameByteBudget::new(65_536);
@@ -570,7 +566,7 @@ async fn legacy_response_budget_includes_waiting_for_state() {
             crate::raft::types::test_replica(1),
         ),
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     };
     write_framed(&mut client, &encode(Operation::Vote, &request).unwrap())
         .await
@@ -617,7 +613,7 @@ async fn legacy_response_budget_includes_waiting_for_state() {
         .expect("late legacy response kept the stream open")
         .unwrap();
     tokio::time::resume();
-    assert_closed(&mut client).await;
+    assert_closed(client.test_raw_mut()).await;
     fixture.stop().await;
 }
 
@@ -625,10 +621,12 @@ async fn legacy_response_budget_includes_waiting_for_state() {
 async fn session_expiry_while_waiting_for_state_prevents_inbound_raft() {
     let fixture = Fixture::new(250).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+    let client = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
     let (server, _) = listener.accept().await.unwrap();
+    let mut client = crate::auth::test_connection(client, true);
+    let server = crate::auth::test_connection(server, false);
     let local = crate::raft::types::test_replica(1);
     let context = fixture
         .network
@@ -694,7 +692,7 @@ async fn session_expiry_while_waiting_for_state_prevents_inbound_raft() {
         .unwrap()
         .unwrap();
     assert_eq!(state.read().await.vote, before);
-    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(client.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
     tokio::time::resume();
     fixture.stop().await;
 }

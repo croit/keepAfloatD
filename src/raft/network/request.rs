@@ -159,11 +159,11 @@ mod tests {
             ),
             (
                 RaftRequest::Vote(vote()),
-                r#"{"vote":{"vote":{"leader_id":{"term":7,"node_id":"0000000000000002:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"},"committed":false},"last_log_id":null,"leadership_transfer":false}}"#,
+                r#"{"vote":{"vote":{"leader_id":{"term":7,"node_id":"0000000000000002:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"},"committed":false},"last_log_id":null,"leadership_transfer_from":null}}"#,
             ),
             (
                 RaftRequest::PreVote(vote()),
-                r#"{"pre_vote":{"vote":{"leader_id":{"term":7,"node_id":"0000000000000002:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"},"committed":false},"last_log_id":null,"leadership_transfer":false}}"#,
+                r#"{"pre_vote":{"vote":{"leader_id":{"term":7,"node_id":"0000000000000002:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"},"committed":false},"last_log_id":null,"leadership_transfer_from":null}}"#,
             ),
             (
                 RaftRequest::AppendEntries(AppendEntriesRequest::<TypeConfig> {
@@ -420,5 +420,29 @@ mod tests {
             panic!("pre-vote decoded as a different request");
         };
         assert_eq!(encode(Operation::PreVote, &decoded).unwrap(), bytes);
+    }
+    #[test]
+    fn legacy_transfer_flag_does_not_grant_transfer_authority() {
+        for operation in ["vote", "pre_vote"] {
+            for legacy in [false, true] {
+                let request = VoteRequest::<TypeConfig>::new(
+                    VoteOf::<TypeConfig>::new(7, crate::raft::types::test_replica(2)),
+                    None,
+                );
+                let mut payload = serde_json::to_value(request).unwrap();
+                payload
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("leadership_transfer_from");
+                payload["leadership_transfer"] = legacy.into();
+                let wire = serde_json::to_vec(&serde_json::json!({operation: payload})).unwrap();
+                let decoded = decode(&wire).unwrap();
+                let request = match decoded {
+                    RaftRequest::Vote(request) | RaftRequest::PreVote(request) => request,
+                    _ => panic!("wrong operation"),
+                };
+                assert!(request.leadership_transfer_from.is_none());
+            }
+        }
     }
 }

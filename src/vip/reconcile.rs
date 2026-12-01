@@ -50,11 +50,12 @@ fn takeover_lifetime(
     proof_lifetime: tokio::time::Duration,
     vip_count: usize,
 ) -> tokio::time::Duration {
-    // #26: reserve a reconcile tick plus bounded address/marker deletion per VIP.
-    let cleanup_work = u32::try_from(vip_count).map_or(tokio::time::Duration::MAX, |count| {
-        super::SHUTDOWN_VIP_BUDGET.saturating_mul(count)
-    });
-    proof_lifetime.saturating_add(RECONCILE_TICK.saturating_add(cleanup_work))
+    // #52 accounts for clock rates; #58 narrows the supported maximum ratio to 5/4.
+    // #57: finite lifetimes bound the effect tail without waiting for every cleanup batch.
+    proof_lifetime
+        .checked_add(super::expiry_budget(vip_count).unwrap_or(tokio::time::Duration::MAX))
+        .and_then(crate::runtime_permission::clock_bound)
+        .unwrap_or(tokio::time::Duration::MAX)
 }
 
 /// Reconcile each VIP independently so one cleanup cannot delay another deadline.
@@ -70,6 +71,8 @@ pub async fn run_reconcile_loop(
     node_id: u64,
 ) {
     use futures::stream::{FuturesUnordered, StreamExt};
+    #[cfg(test)]
+    vip_local.observe_health(local_healthy.clone(), consensus_fresh.clone());
     let mut workers = FuturesUnordered::new();
     for (vip, iface) in vip_table.iter().cloned() {
         workers.push(worker::run(
@@ -194,25 +197,43 @@ mod cleanup_budget_tests {
         )
     }
 
+    #[test]
+    fn approved_clock_margin_retains_a_bounded_takeover_wait() {
+        assert_eq!(
+            takeover_lifetime(Duration::from_secs(7), 3),
+            Duration::from_micros(14_688_000),
+        );
+    }
+
+    #[test]
+    fn finite_kernel_lifetimes_bound_takeover_independently_of_vip_count() {
+        for count in [1, 2, 10] {
+            assert_eq!(
+                takeover_lifetime(Duration::from_secs(11), count),
+                Duration::from_micros(19_688_000),
+                "{count} VIPs"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn takeover_wait_includes_cleanup_verification_and_retries() {
+    async fn takeover_wait_includes_writer_and_kernel_expiry() {
         let mut memory = ReconcileMemory::new(Duration::from_secs(1), 1);
         let assignment = assignment();
         assert!(!ready(&mut memory, &assignment, None));
         tokio::time::advance(Duration::from_millis(1_750)).await;
         assert!(
             !ready(&mut memory, &assignment, None),
-            "two bare command timeouts do not cover verified cleanup retries"
+            "two bare command timeouts do not cover the independent expiry tail"
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn takeover_wait_scales_with_the_full_configured_vip_count() {
-        for count in [0_u32, 1, 2] {
+    async fn takeover_wait_covers_kernel_expiry_for_every_group_size() {
+        for count in [0_u32, 1, 2, 4, 5, 10] {
             let mut memory = ReconcileMemory::new(Duration::from_secs(1), count as usize);
             let assignment = assignment();
-            let expected =
-                Duration::from_millis(1_250) + Duration::from_secs(12 * u64::from(count));
+            let expected = Duration::from_micros(if count == 0 { 2_188_000 } else { 7_188_000 });
             assert!(!ready(&mut memory, &assignment, None));
             tokio::time::advance(expected - Duration::from_millis(1)).await;
             assert!(!ready(&mut memory, &assignment, None), "count {count}");
@@ -221,11 +242,29 @@ mod cleanup_budget_tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn faster_replacement_waits_for_slower_previous_holder_cleanup() {
+        let proof = Duration::from_secs(11);
+        let old_clock_budget = proof + crate::vip::expiry_budget(10).unwrap();
+        let mut memory = ReconcileMemory::new(proof, 10);
+        let assignment = assignment();
+        assert!(!ready(&mut memory, &assignment, None));
+        tokio::time::advance(old_clock_budget).await;
+        assert!(
+            !ready(&mut memory, &assignment, None),
+            "a 25%-faster replacement must still cover the old holder's real cleanup time"
+        );
+        tokio::time::advance(Duration::from_micros(3_938_000) - Duration::from_millis(1)).await;
+        assert!(!ready(&mut memory, &assignment, None));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(ready(&mut memory, &assignment, None));
+    }
+
     #[test]
-    fn maximum_supported_vip_count_preserves_full_cleanup_budget() {
+    fn maximum_supported_vip_count_has_the_same_kernel_expiry_fence() {
         assert_eq!(
             takeover_lifetime(Duration::from_secs(1), u32::MAX as usize),
-            Duration::from_millis(1_250) + Duration::from_secs(12 * u64::from(u32::MAX))
+            Duration::from_micros(7_188_000)
         );
     }
 

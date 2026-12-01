@@ -11,6 +11,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
+mod kernel_deadline;
+mod kernel_wait;
+
 /// Bound reaping after a timed-out process group has received SIGKILL.
 pub(crate) const PROCESS_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 /// Grace period for draining a child's stdout/stderr after it has exited (or been killed). A
@@ -153,6 +156,12 @@ impl GroupedChild {
             () = cancelled => None,
         };
         let wait_elapsed = started.elapsed();
+        // Read before the kill, while the child still waits on whatever held it (#36).
+        let before_kill = if matches!(wait_result, Some(Err(_))) {
+            Some(kernel_wait_of(pid).await)
+        } else {
+            None
+        };
         let cleanup_started = std::time::Instant::now();
         let cleanup_result = self.group.terminate();
         let cleanup_elapsed = cleanup_started.elapsed();
@@ -168,6 +177,12 @@ impl GroupedChild {
                     .await
                     .ok();
                 let reap_elapsed = reap_started.elapsed();
+                // A child still there after SIGKILL is stuck in the kernel; say where.
+                let after_reap = if reap.is_none() {
+                    format!(" after_reap={}", kernel_wait_of(pid).await)
+                } else {
+                    String::new()
+                };
                 let status = reap.as_ref().and_then(|result| result.as_ref().ok());
                 let child_reaped = status.is_some();
                 let exit_code = status.and_then(ExitStatus::code);
@@ -176,12 +191,13 @@ impl GroupedChild {
                 let error = deadline_missed(
                     error.kind(),
                     format!(
-                        "{error}; pid={pid} budget_ms={} wait_ms={} overrun_ms={} cleanup_ms={} reap_ms={} exit_code={exit_code:?} signal={signal:?}",
+                        "{error}; pid={pid} budget_ms={} wait_ms={} overrun_ms={} cleanup_ms={} reap_ms={} exit_code={exit_code:?} signal={signal:?} before_kill={}{after_reap}",
                         timeout.as_millis(),
                         wait_elapsed.as_millis(),
                         wait_elapsed.saturating_sub(timeout).as_millis(),
                         cleanup_elapsed.as_millis(),
                         reap_elapsed.as_millis(),
+                        before_kill.unwrap_or_default(),
                     ),
                 );
                 (Err(error), child_reaped)
@@ -288,6 +304,17 @@ fn timed_out_error(timeout: Duration, reap: Option<io::Result<ExitStatus>>) -> i
         }
         None => io::Error::other("child command timed out and child reap also timed out"),
     }
+}
+
+/// Bound on reading a timed-out child's kernel wait, so the diagnostic can only add this much
+/// to the kill it precedes.
+const KERNEL_WAIT_BUDGET: Duration = Duration::from_millis(50);
+
+async fn kernel_wait_of(pid: i32) -> String {
+    kernel_wait::within(KERNEL_WAIT_BUDGET, move || {
+        kernel_wait::snapshot(std::path::Path::new("/proc"), pid)
+    })
+    .await
 }
 
 /// Spawn a noninteractive command with null stdin in an owned Linux process group.
@@ -447,7 +474,42 @@ pub(crate) async fn run_status_tracked(
     timeout: Duration,
     tracker: &ChildTracker,
 ) -> io::Result<ExitStatus> {
+    run_status_tracked_with_deadline(command, timeout, tracker, None).await
+}
+
+pub(crate) async fn run_status_tracked_until(
+    command: &mut Command,
+    timeout: Duration,
+    tracker: &ChildTracker,
+    deadline: std::time::Instant,
+) -> io::Result<ExitStatus> {
+    run_status_tracked_with_deadline(command, timeout, tracker, Some(deadline)).await
+}
+
+async fn run_status_tracked_with_deadline(
+    command: &mut Command,
+    timeout: Duration,
+    tracker: &ChildTracker,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<ExitStatus> {
+    let guard = if let Some(deadline) = deadline {
+        if deadline <= std::time::Instant::now() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "VIP writer deadline expired",
+            ));
+        }
+        let expiry = deadline.checked_add(PROCESS_REAP_TIMEOUT).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "VIP writer deadline overflow")
+        })?;
+        let guard = kernel_deadline::KernelDeadline::arm(expiry)?;
+        kernel_deadline::kill_with_parent(command.as_std_mut())?;
+        Some(guard)
+    } else {
+        None
+    };
     let child = spawn_grouped(command)?;
+    let guard = guard.map(kernel_deadline::PendingDeadline::new);
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
     let run = TrackedRun::new(tracker.clone());
     let mut abandonment = Abandonment {
@@ -460,6 +522,9 @@ pub(crate) async fn run_status_tracked(
             let _ = cancelled.await;
         };
         let (result, reaped) = child.wait_status_or_cancel(timeout, cancelled).await;
+        if let Some(guard) = guard {
+            guard.finish(reaped);
+        }
         run.finish(reaped);
         result
     });
@@ -756,6 +821,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_timed_out_child_reports_its_kernel_wait_before_the_kill() {
+        let mut command = shell("sleep 30");
+        null_stdio(&mut command);
+
+        let error = run_status(&mut command, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains(" before_kill={state=S"), "{message}");
+        assert!(
+            !message.contains("after_reap="),
+            "a child reaped in time has nothing left to report: {message}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_tracked_command_settles_once_its_child_is_reaped() {
         let tracker = ChildTracker::default();
         let mut command = shell("exit 0");
@@ -916,7 +998,8 @@ mod tests {
         }
         assert!(!diagnostic.contains("secret-argument-sentinel"));
         assert!(!diagnostic.contains("secret-environment-sentinel"));
-        assert!(!diagnostic.contains("sleep"));
+        // The kernel wait names states such as "sleeping", so match the command itself.
+        assert!(!diagnostic.contains("sleep 30"), "{diagnostic}");
     }
 
     async fn without_clock_advance<F: std::future::Future>(future: F) -> F::Output {

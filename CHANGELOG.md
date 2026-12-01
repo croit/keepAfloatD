@@ -5,6 +5,47 @@ All notable changes to keepafloatd. Versions follow the calendar scheme
 project tracker. Release preparation may precede publication; the
 published release pages confirm which artifacts are available.
 
+## Unreleased
+
+### Compatibility and upgrade
+
+- Protocol v4 authenticates and sequences every request and response (#53).
+  It is incompatible with the wire-v3 format in v2610.2.
+- Fingerprint v3 introduced bounded cleanup batches (#52); fingerprint v4
+  requires finite address lifetimes and independent writer expiry (#57).
+  An older owner may retain permanent addresses and cannot safely mix with v4.
+- Fingerprint v5 narrows the supported monotonic clock-rate ratio to 1.25:1 (#58),
+  shortening admission and takeover margins while preserving all release/expiry gates.
+- Upgrade and rollback require a full group stop, verified VIP/marker cleanup and
+  the same binary on every member, including offline members. See
+  [the procedure](docs/operations.md#fingerprint-version-5-clock-margin).
+  YAML, CLI, paths, status notifications and existing service units remain compatible.
+
+### Consensus dependency
+
+- OpenRaft is pinned to stable `0.10.0` (#58), replacing `0.10.0-alpha.37`.
+  The upgrade includes upstream replication/commit, snapshot and membership
+  safety fixes while keeping the store volatile.
+- Replacement admission explicitly retains committed joint consensus, including
+  four-voter replacements for which upstream can optimize that stage away.
+- Append replies preserve the authenticated wire variants and exact accepted
+  prefix. Leadership-transfer authority requires a committed vote from an
+  admitted exact boot. Wire v4 and application contracts remain unchanged; the accompanying timing
+  policy requires fingerprint v5. Mixed-version rolling upgrades are not qualified.
+- License inventory regeneration now preserves the previous file if metadata
+  collection or JSON parsing fails; this surfaced while qualifying the update.
+
+### VIP ownership and recovery
+
+- IPv4 and IPv6 VIPs expire in the kernel when their accepted health proof is no
+  longer renewed. A kernel timer bounds pending writes even during userspace
+  process suspension. Explicit kernel/clock prerequisites still apply; a paused
+  kernel requires external fencing.
+- The effect-expiry tail replaces VIP-count-dependent cleanup time in takeover and
+  startup/rejoin activation fences. Admission reservation and restart quarantine
+  remain unchanged. Runtime qualification and remaining limits are recorded in
+  the [expiry contract](docs/vip-expiry-design.md).
+
 ## v2610.2 (2026-10-30)
 
 Changes since `v2610.1`.

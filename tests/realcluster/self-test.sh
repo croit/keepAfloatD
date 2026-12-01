@@ -113,6 +113,32 @@ secret_read_failure_never_attempts_a_write() {
   return "${result}"
 }
 
+secret_preparation_respects_repair_policy() (
+  local policy="$1" fixture="$2" expected="$3" writes="$4" status=0
+  local calls
+  calls=$(mktemp)
+  trap 'rm -f "$calls"' EXIT
+  if [[ "$policy" == default ]]; then unset REALCLUSTER_SECRET_REPAIR
+  else REALCLUSTER_SECRET_REPAIR="$policy"; fi
+  REALCLUSTER_SECRET=""
+  [[ "$fixture" != expected-mismatch ]] || REALCLUSTER_SECRET=expected-secret-fixture-0123456789
+  node_sh() {
+    if [[ "$*" == *'sed -i'* ]]; then printf 'write\n' >> "$calls"; return 0; fi
+    [[ "$fixture" != read-error ]] || return 255
+    [[ "$fixture" != missing ]] || return 0
+    if [[ "$fixture" == mismatch && "$1" == "${NODE_IPS[2]}" ]]; then
+      printf 'different-secret-fixture-0123456789\n'
+    else printf 'matching-secret-fixture-0123456789\n'; fi
+  }
+  openssl() { printf 'generated-secret-fixture-0123456789\n'; }
+  prepare_cluster_secret >/dev/null 2>&1 || status=$?
+  [[ "$status" == "$expected" && "$(wc -l < "$calls")" -eq "$writes" ]] || return 1
+  if [[ "$status" == 0 && "$policy" == 0 ]]; then
+    [[ "$REALCLUSTER_SECRET" == matching-secret-fixture-0123456789 &&
+       "$REALCLUSTER_SECRET_CHANGED" == 0 ]]
+  fi
+)
+
 secret_audit_is_read_only_and_rejects_mismatch() {
   local calls mode=matching result=0
   calls="$(mktemp)"
@@ -136,6 +162,14 @@ secret_audit_is_read_only_and_rejects_mismatch() {
   rm -f "${calls}"
   return "${result}"
 }
+
+assert 'read-only preparation retains matching generated secrets' secret_preparation_respects_repair_policy 0 matching 0 0
+assert 'read-only preparation rejects a missing secret without writes' secret_preparation_respects_repair_policy 0 missing 1 0
+assert 'read-only preparation rejects peer mismatch without writes' secret_preparation_respects_repair_policy 0 mismatch 1 0
+assert 'read-only preparation rejects a conflicting expected secret without writes' secret_preparation_respects_repair_policy 0 expected-mismatch 1 0
+assert 'read-only preparation propagates read failure without writes' secret_preparation_respects_repair_policy 0 read-error 1 0
+assert 'invalid secret repair policy cannot write' secret_preparation_respects_repair_policy 2 missing 2 0
+assert 'default preparation preserves legacy repair behavior' secret_preparation_respects_repair_policy default missing 0 3
 
 live_holder_check_rejects_survivor_duplicates() (
   VIPS=(192.0.2.10 192.0.2.11 192.0.2.12)

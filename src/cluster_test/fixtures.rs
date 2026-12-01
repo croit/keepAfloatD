@@ -1,6 +1,7 @@
 use super::CLUSTER_TEST_ADDR;
 use crate::config::{Config, HealthConfig, PeerConfig, RaftTuneConfig, VipConfig};
 use crate::listener::ListenerSource;
+use crate::listener::test_support::rebind_released;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -121,6 +122,16 @@ impl ClusterFixture {
             })
             .collect();
         Self { peers, reserved }
+    }
+
+    pub(super) async fn bind_for_restart(nodes: usize) -> Self {
+        let fixture = Self::bind(nodes).await;
+
+        for peer in &fixture.peers {
+            let source: SocketAddr = peer.raft_address.parse().unwrap();
+            crate::connection_admission::test_support::reset_source_on_close(source.ip());
+        }
+        fixture
     }
 
     pub(super) fn config(&self, node_idx: usize, vips: &[VipConfig]) -> Arc<Config> {
@@ -249,20 +260,9 @@ async fn stopped_node_listener_is_not_stolen_by_another_nodes_outbound_port() {
         .unwrap();
     let client = outbound.connect(peer.local_addr().unwrap()).await.unwrap();
     let (accepted, _) = peer.accept().await.unwrap();
-    // A concurrent spawn can retain the closed listener until its child execs or exits.
-    let restarted = tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            match ListenerSource::Configured.bind(stopped).await {
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                    tokio::task::yield_now().await;
-                }
-                result => return result,
-            }
-        }
-    })
-    .await
-    .expect("another node's outgoing port must not occupy the stopped listener")
-    .expect("reopen the released listener");
+    let restarted = rebind_released(stopped)
+        .await
+        .expect("another node's outgoing port must not occupy the stopped listener");
     assert_eq!(restarted.local_addr().unwrap(), stopped);
     assert_eq!(
         client.local_addr().unwrap(),
@@ -290,7 +290,7 @@ async fn fixture_connection_uses_reserved_address_and_advertised_source() {
     drop(client);
     drop(server);
     drop(listener);
-    let restarted = ListenerSource::Configured.bind(address).await.unwrap();
+    let restarted = rebind_released(address).await.unwrap();
     assert_eq!(restarted.local_addr().unwrap(), address);
     assert_eq!(cluster.config(0, &[]).raft_listen, cfg.raft_listen);
 }
@@ -446,4 +446,60 @@ async fn config_endpoints_stay_reserved_through_listener_transfer() {
             );
         }
     }
+}
+
+async fn completed_fixture_exchange(fixture: ClusterFixture) -> std::io::Result<usize> {
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        completed_fixture_exchange_inner(fixture),
+    )
+    .await
+    .expect("fixture TCP exchange timed out")
+}
+
+async fn completed_fixture_exchange_inner(mut fixture: ClusterFixture) -> std::io::Result<usize> {
+    let cfg = fixture.config(0, &[]);
+    let address = cfg.raft_listen.parse().unwrap();
+    let listener = fixture.take_raft(0).bind(address).await.unwrap();
+    let mut client =
+        crate::connection_admission::connect_from_advertised(&cfg.raft_listen, &cfg.raft_listen)
+            .await
+            .unwrap();
+    let (mut server, source) = listener.accept().await.unwrap();
+    assert_eq!(source.ip(), address.ip());
+    let reply = vec![0x5a; 64 * 1024];
+    let expected = reply.clone();
+    let served = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut request = [0; 4];
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"ping");
+        server.write_all(&reply).await.unwrap();
+        server.read(&mut [0]).await
+    });
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    client.write_all(b"ping").await.unwrap();
+    let mut received = vec![0; expected.len()];
+    client.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, expected);
+    drop(client);
+    served.await.unwrap()
+}
+
+#[tokio::test]
+async fn ordinary_fixture_connection_finishes_with_graceful_eof() {
+    assert_eq!(
+        completed_fixture_exchange(ClusterFixture::bind(1).await)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn restart_fixture_finishes_reply_then_resets_the_closed_connection() {
+    let error = completed_fixture_exchange(ClusterFixture::bind_for_restart(1).await)
+        .await
+        .expect_err("restart-only fixture must not retain a completed TCP close handshake");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
 }

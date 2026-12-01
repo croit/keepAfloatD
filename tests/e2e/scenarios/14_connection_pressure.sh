@@ -54,9 +54,13 @@ assert_pressure_bounded() {
   }
 }
 
+takeover_budget="$(takeover_budget_seconds 20 "${NODES[@]}")"
+readonly takeover_budget
+
 runner_sh "rm -f '${PRESSURE_STOP}' '${PRESSURE_STATUS}'"
-compose exec -T e2e-runner timeout "$(cleanup_budget_seconds 100)" python3 -u - \
-  --status "${PRESSURE_STATUS}" --stop "${PRESSURE_STOP}" --duration "$(cleanup_budget_seconds 90)" \
+# The scenario stops pressure after its assertions; the watchdog bounds an orphaned client.
+compose exec -T e2e-runner timeout 900 python3 -u - \
+  --status "${PRESSURE_STATUS}" --stop "${PRESSURE_STOP}" \
   --endpoint node-a,10.50.0.10,17100,raft \
   --endpoint node-a,10.50.0.10,17101,submit \
   --endpoint node-b,10.50.0.11,17110,raft \
@@ -92,8 +96,8 @@ survivors=()
 for node in "${NODES[@]}"; do
   [[ "${node}" == "${old_leader_svc}" ]] || survivors+=("${node}")
 done
-# Include the configured cleanup allowance only in the silent-holder fallback.
-wait_for_even_over_nodes "$(cleanup_budget_seconds 20)" "${survivors[@]}"
+# Keep pressure active through the complete policy-derived stale takeover wait.
+wait_for_even_over_nodes "${takeover_budget}" "${survivors[@]}"
 assert_pressure_bounded
 log "leader failover and unique reachable VIPs passed under sustained connection pressure"
 

@@ -3,10 +3,7 @@
 use super::authorization::{AdmissionController, ReplicaId, ReplicationConflict};
 use super::request::{self, Operation, RaftRequest, encode};
 use super::status;
-use super::wire::{
-    epochs_compatible, peer_semantics_compatible, read_framed_bounded_with_timeout_and_budget,
-    write_framed_tcp_checked,
-};
+use super::wire::{epochs_compatible, peer_semantics_compatible, write_framed_tcp_checked};
 use crate::config::ClusterConfigFingerprint;
 use crate::connection_admission::FrameByteBudget;
 use crate::raft::KafRaft;
@@ -19,7 +16,6 @@ use std::future::Future;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
@@ -154,7 +150,7 @@ pub(super) fn legacy_response_budget(heartbeat_interval_ms: u64) -> Duration {
 pub(super) async fn serve_raft_stream(
     raft: KafRaft,
     state_ref: Arc<RwLock<KafStorageState>>,
-    mut stream: TcpStream,
+    mut stream: crate::auth::Connection<TcpStream>,
     peer: InboundPeer,
     policy: InboundStreamPolicy,
 ) -> anyhow::Result<()> {
@@ -165,29 +161,22 @@ pub(super) async fn serve_raft_stream(
     // legacy response budget.
     let mut peer_supports_cancellation_safe_rpc = false;
     loop {
-        let first = match tokio::time::timeout(policy.idle_timeout, stream.read_u8())
+        let buf = match stream
+            .read_after_idle(
+                policy.max_frame_bytes,
+                |length| policy.frame_byte_budget.try_reserve(length),
+                policy.idle_timeout,
+                RAFT_FRAME_READ_TIMEOUT,
+            )
             .await
-            .context("raft idle read timed out")?
         {
-            Ok(first) => first,
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(error) => return Err(error.into()),
-        };
-        let mut framed = Cursor::new([first]).chain(&mut stream);
-        let buf = match read_framed_bounded_with_timeout_and_budget(
-            &mut framed,
-            policy.max_frame_bytes,
-            RAFT_FRAME_READ_TIMEOUT,
-            &policy.frame_byte_budget,
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Ok((bytes, permit)) => super::wire::BudgetedFrame::new(bytes, permit),
+            Err(error) => {
+                let error = error.into_io();
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
                     break;
                 }
-                return Err(e.into());
+                return Err(error.into());
             }
         };
 
@@ -317,7 +306,7 @@ pub(super) async fn serve_raft_stream(
             dispatch_started.elapsed(),
             policy.legacy_response_budget,
             RAFT_RESPONSE_WRITE_TIMEOUT,
-            write_framed_tcp_checked(&stream, &body, || async {
+            write_framed_tcp_checked(&mut stream, &body, || async {
                 if !config_gate.is_status {
                     let replica = peer.replica.ok_or_else(|| {
                         std::io::Error::new(
@@ -441,9 +430,12 @@ async fn dispatch_request(
                 );
                 openraft::raft::AppendEntriesResponse::<crate::raft::TypeConfig>::Conflict
             } else {
-                raft.append_entries(req)
+                let sent_tail = super::append::last_log_id(&req);
+                let result = raft
+                    .append_entries(req)
                     .await
-                    .map_err(|e| anyhow::anyhow!("append_entries: {:?}", e))?
+                    .map_err(|e| anyhow::anyhow!("append_entries: {:?}", e))?;
+                super::append::encode_reply(result, sent_tail)
             };
             Ok(encode(Operation::AppendEntries, &resp)?)
         }
@@ -487,7 +479,7 @@ mod tests {
     use crate::raft::types::TypeConfig;
     use openraft::alias::VoteOf;
     use openraft::raft::{AppendEntriesRequest, VoteRequest};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     fn inbound_peer(id: u64, epoch: Option<u128>) -> InboundPeer {
@@ -1151,8 +1143,10 @@ mod tests {
             .await
             .unwrap();
         let listener_address = listener.local_addr().unwrap();
-        let mut client = TcpStream::connect(listener_address).await.unwrap();
+        let client = TcpStream::connect(listener_address).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
+        let server = crate::auth::test_connection(server, false);
+        let mut client = crate::auth::test_connection(client, true);
         let raft_for_server = raft.clone();
         let server_task = tokio::spawn(async move {
             serve_raft_stream(
@@ -1259,9 +1253,9 @@ mod tests {
         )
         .await;
 
-        let mut stream = TcpStream::connect(address).await.unwrap();
-        write_replica_handshake(
-            &mut stream,
+        let stream = TcpStream::connect(address).await.unwrap();
+        let mut stream = write_replica_handshake(
+            stream,
             crate::raft::types::test_replica(1),
             1,
             Some("cluster-test-secret-01234567890123"),
@@ -1270,10 +1264,9 @@ mod tests {
         )
         .await
         .unwrap();
-        stream.write_all(&2_u32.to_be_bytes()).await.unwrap();
-        stream.write_all(b"{}").await.unwrap();
+        stream.write(b"{}").await.unwrap();
         let mut byte = [0_u8; 1];
-        assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        assert_eq!(stream.test_raw_mut().read(&mut byte).await.unwrap(), 0);
 
         network.shutdown().await.unwrap();
         raft.shutdown().await.unwrap();
@@ -1318,11 +1311,11 @@ mod tests {
         )
         .await;
 
-        let mut stream = crate::connection_admission::connect_from_advertised(&address, &address)
+        let stream = crate::connection_admission::connect_from_advertised(&address, &address)
             .await
             .unwrap();
-        write_replica_handshake(
-            &mut stream,
+        let mut stream = write_replica_handshake(
+            stream,
             crate::raft::types::test_replica(1),
             1,
             Some("cluster-test-secret-01234567890123"),

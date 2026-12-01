@@ -111,11 +111,11 @@ fn admission_records_bind_exact_boots_role_and_payload() {
 }
 
 #[test]
-fn boot_admission_requires_incompatible_wire_version_three() {
+fn boot_admission_requires_incompatible_wire_version_four() {
     for listener in [Listener::Raft, Listener::Submit] {
         assert_eq!(
             hello(Peer::new(1, None, true), 2, listener, 1, [1; 32])[8],
-            3,
+            4,
             "boot-aware admission must not negotiate the previous protocol"
         );
     }
@@ -178,11 +178,11 @@ async fn boot_nonce_is_authenticated_and_old_version_is_rejected() {
 }
 
 #[test]
-fn tagged_wire_requires_authentication_version_three() {
+fn tagged_wire_requires_authentication_version_four() {
     for listener in [Listener::Raft, Listener::Submit] {
         assert_eq!(
             hello(Peer::new(1, None, true), 2, listener, 1, [1; 32])[8],
-            3
+            4
         );
     }
 }
@@ -219,7 +219,7 @@ async fn version_one_hellos_cannot_elicit_handshake_proofs() {
         let old_reply = async {
             let mut request = [0; HELLO_BYTES];
             old_server.read_exact(&mut request).await.unwrap();
-            assert_eq!(request[8], 3);
+            assert_eq!(request[8], 4);
             let mut response = hello(Peer::new(2, None, true), 1, listener, 2, [2; 32]);
             response[8] = 1;
             old_server.write_all(&response).await.unwrap();
@@ -557,7 +557,7 @@ fn transcript_matches_python_probe_golden_vector() {
     let actual: String = tag.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(
         actual,
-        "d7ea2643ac34c4c244ab7f3aef92bb05b505edd9267fca83286fe456050635f7"
+        "d683db6cdba3047d7f89a3e27f3e8704c3e6c90da97651f0e76d32300c8dd5b9"
     );
 }
 

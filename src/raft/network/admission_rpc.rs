@@ -52,13 +52,13 @@ impl super::RaftNetworkImpl {
                 request.consumer == local,
                 "admission request belongs to another boot"
             );
-            let mut stream = crate::connection_admission::connect_from_advertised(
+            let stream = crate::connection_admission::connect_from_advertised(
                 &self.config.raft_listen,
                 &peer.raft_address,
             )
             .await?;
-            let authenticated = crate::auth::client_bound(
-                &mut stream,
+            let mut stream = crate::auth::connect(
+                stream,
                 crate::auth::Peer::for_replica(local, None, true),
                 target.physical_id,
                 self.config.cluster_secret.as_deref(),
@@ -66,10 +66,10 @@ impl super::RaftNetworkImpl {
             )
             .await?;
             anyhow::ensure!(
-                authenticated.peer.replica() == Some(target),
+                stream.peer.replica() == Some(target),
                 crate::raft::network::DestinationBootChanged("admission")
             );
-            let binding = authenticated.binding;
+            let binding = stream.binding;
             let record = SignedAdmission::sign(
                 self.config.cluster_secret.as_deref(),
                 REQUEST_ROLE,
@@ -88,12 +88,12 @@ impl super::RaftNetworkImpl {
             let response: AdmissionRpc = decode_payload(&body, Operation::Admission)?;
             Ok(ReceivedGrant::authenticate(
                 self.config.cluster_secret.as_deref(),
-                authenticated
+                stream
                     .peer
                     .replica()
                     .context("admission peer omitted boot identity")?,
                 local,
-                authenticated.binding,
+                stream.binding,
                 &request,
                 response,
             )?)
@@ -218,9 +218,9 @@ mod tests {
             ..test_replica(2)
         };
         let server = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            crate::auth::server_bound(
-                &mut stream,
+            let (stream, _) = listener.accept().await.unwrap();
+            let _stream = crate::auth::accept(
+                stream,
                 crate::auth::Peer::for_replica(restarted, None, true),
                 Some("network-test-secret"),
                 crate::auth::Listener::Raft,
@@ -336,15 +336,19 @@ mod tests {
                 super::super::RaftNetworkImpl::new(Arc::new(config), state.clone(), authority)
                     .unwrap();
             let server = async {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let authenticated = crate::auth::server_bound(
-                    &mut stream,
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = crate::auth::accept(
+                    stream,
                     crate::auth::Peer::for_replica(test_replica(2), None, true),
                     Some("network-test-secret"),
                     crate::auth::Listener::Raft,
                 )
                 .await
                 .unwrap();
+                let authenticated = crate::auth::AuthenticatedPeer {
+                    peer: stream.peer,
+                    binding: stream.binding,
+                };
                 let body = read_framed_bounded(&mut stream, 65_536).await.unwrap();
                 let request: AdmissionRpc = decode_payload(&body, Operation::Admission).unwrap();
                 request
@@ -491,20 +495,18 @@ mod tests {
                 ManagementResult::Discovery { genesis: None, .. }
             ));
             assert_eq!(authority.calls.load(Ordering::SeqCst), 2);
-            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            assert_eq!(
-                write_replica_handshake(
-                    &mut stream,
-                    test_replica(1),
-                    2,
-                    Some("network-test-secret"),
-                    None,
-                    true
-                )
-                .await
-                .unwrap(),
-                test_replica(2)
-            );
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut stream = write_replica_handshake(
+                stream,
+                test_replica(1),
+                2,
+                Some("network-test-secret"),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(stream.peer.replica(), Some(test_replica(2)));
             let status = ClusterStatusRequest {
                 probe_from: 1,
                 config_fingerprint: Some(client.config_fingerprint),
@@ -525,7 +527,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(stream.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
             assert!(!raft.is_initialized().await.unwrap());
             let state = state.read().await;
             assert!(state.vote.is_none());

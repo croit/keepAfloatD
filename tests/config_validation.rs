@@ -153,3 +153,73 @@ async fn permission_warnings_only_name_insecure_secret_bearing_files() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_regular_config_is_rejected_before_effects_in_both_modes() {
+    let dir = Fixture(std::env::temp_dir().join(format!("kaf-config-fifo-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("config.yaml");
+    let status = timeout(
+        Duration::from_secs(1),
+        Command::new("mkfifo")
+            .arg(&path)
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(status.success());
+    for cleanup in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_keepafloatd"));
+        command
+            .arg("--config")
+            .arg(&path)
+            .env("PATH", "")
+            .kill_on_drop(true);
+        if cleanup {
+            command.arg("--cleanup-only");
+        }
+        let output = timeout(Duration::from_secs(1), command.output())
+            .await
+            .expect("a FIFO config must be rejected without waiting for a writer")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("regular file"), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_config_is_rejected_before_parsing_in_both_modes() {
+    let dir = Fixture(std::env::temp_dir().join(format!("kaf-config-size-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("config.yaml");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    for cleanup in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_keepafloatd"));
+        command
+            .arg("--config")
+            .arg(&path)
+            .env("PATH", "")
+            .kill_on_drop(true);
+        if cleanup {
+            command.arg("--cleanup-only");
+        }
+        let output = timeout(Duration::from_secs(1), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("size limit"), "{stderr}");
+        assert!(
+            !stderr.contains("parse yaml"),
+            "oversized files must not reach YAML parsing"
+        );
+    }
+}

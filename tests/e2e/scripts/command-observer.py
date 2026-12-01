@@ -81,8 +81,30 @@ def optional(path, name):
         return {"unavailable": "malformed"}
 
 
-def details(path, expected):
+def kernel_capture_due(enabled, kind, age, captured):
+    return enabled and kind == "ip" and age >= 0.150 and not captured
+
+
+def read_kernel_stack(path):
+    try:
+        text = read(path / "stack")
+        if not text:
+            return {"unavailable": "empty_or_restricted"}
+        return {"frames": text.splitlines()}
+    except OSError as error:
+        return {"unavailable": "read_error", "errno": error.errno}
+    except ValueError:
+        return {"unavailable": "read_limit"}
+
+
+def details(path, expected, kernel_stack=False):
+    if kernel_stack:
+        before = stat(path)
+        if before is None or identity(before[1]) != expected:
+            return {"unavailable": "identity_changed_during_read"}
     values = {name: optional(path, name) for name in ("schedstat", "wchan")}
+    if kernel_stack:
+        values["stack"] = read_kernel_stack(path)
     after = stat(path)
     if after is None or identity(after[1]) != expected:
         return {"unavailable": "identity_changed_during_read"}
@@ -295,7 +317,8 @@ def observe(args, output):
     try:
         output.emit("start", interval_ms=20, duration_s=args.duration, max_tracked=MAX_TRACKED,
                     output_limit=LIMIT, clock_ticks=os.sysconf("SC_CLK_TCK"),
-                    sampling_may_miss_children=True, observed_age_is_not_exec_duration=True)
+                    sampling_may_miss_children=True, observed_age_is_not_exec_duration=True,
+                    kernel_stacks=args.kernel_stacks, kernel_threshold_ms=150)
         while not stopped[0] and time.monotonic() < deadline:
             now = time.monotonic()
             gap = now - previous
@@ -326,7 +349,7 @@ def observe(args, output):
                     continue
                 old = tracked.get(key)
                 if old is None or (old["parent"], old["daemon"]) != (value["parent"], value["daemon"]):
-                    old = dict(first=now, first_stat=value["stat"], stage=0)
+                    old = dict(first=now, first_stat=value["stat"], stage=0, kernel_captured=False)
                 age = now - old["first"]
                 stage = old["stage"]
                 if stage < 2 and age >= (0.1, 0.2)[stage]:
@@ -337,7 +360,16 @@ def observe(args, output):
                                 details=details(value["path"], key),
                                 daemon_frame=daemon_frame(current, value["daemon"], value["parent"]))
                     stage += 1
+                captured = old["kernel_captured"]
+                if kernel_capture_due(args.kernel_stacks, value["kind"], age, captured):
+                    output.emit("slow_ip_kernel", identity=key, parent=value["parent"],
+                                daemon=value["daemon"], threshold_ms=150,
+                                observed_age_ms=round(age * 1000, 3), stat=value["stat"],
+                                sample_gap_ms=round(gap * 1000, 3),
+                                details=details(value["path"], key, kernel_stack=True))
+                    captured = True
                 following[key] = dict(first=old["first"], first_stat=old["first_stat"], stage=stage,
+                                      kernel_captured=captured,
                                       parent=value["parent"],
                                       daemon=value["daemon"], stat=value["stat"], last_seen_ns=int(now * 1e9))
             tracked = following
@@ -369,6 +401,8 @@ def main():
     parser.add_argument("--duration", type=float, default=1800)
     parser.add_argument("--root-pid", type=int)
     parser.add_argument("--proc-root", type=Path, default=Path("/proc"), help="fixture proc tree only")
+    parser.add_argument("--kernel-stacks", action="store_true",
+                        help="read kernel stacks of observed ip children at 150 ms; requires permission")
     args = parser.parse_args()
     if not math.isfinite(args.duration) or not 0 < args.duration <= 1800:
         parser.error("duration must be positive and at most 1800 seconds")

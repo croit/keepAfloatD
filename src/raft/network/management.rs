@@ -130,13 +130,13 @@ impl crate::raft::network::RaftNetworkImpl {
                 .get_peer(target.physical_id)
                 .ok_or_else(|| anyhow::anyhow!("management target is not configured"))?;
             let local = self.admission.local_replica();
-            let mut stream = crate::connection_admission::connect_from_advertised(
+            let stream = crate::connection_admission::connect_from_advertised(
                 &self.config.raft_listen,
                 &peer.raft_address,
             )
             .await?;
-            let authenticated = crate::auth::client_bound(
-                &mut stream,
+            let mut stream = crate::auth::connect(
+                stream,
                 crate::auth::Peer::for_replica(local, None, true),
                 target.physical_id,
                 self.config.cluster_secret.as_deref(),
@@ -144,7 +144,7 @@ impl crate::raft::network::RaftNetworkImpl {
             )
             .await?;
             anyhow::ensure!(
-                authenticated.peer.replica() == Some(target),
+                stream.peer.replica() == Some(target),
                 crate::raft::network::DestinationBootChanged("management")
             );
             let mut nonce = [0; 32];
@@ -155,7 +155,7 @@ impl crate::raft::network::RaftNetworkImpl {
                 REQUEST_ROLE,
                 local,
                 target,
-                authenticated.binding,
+                stream.binding,
                 ManagementRequest { nonce, action },
             )?;
             let body = encode(Operation::AdmissionControl, &request)?;
@@ -172,7 +172,7 @@ impl crate::raft::network::RaftNetworkImpl {
                 self.config.cluster_secret.as_deref(),
                 target,
                 local,
-                authenticated.binding,
+                stream.binding,
                 nonce,
                 &response,
             )?;
@@ -477,15 +477,19 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let network = client(&listener, 65_536).await;
             let server = async {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let authenticated = crate::auth::server_bound(
-                    &mut stream,
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = crate::auth::accept(
+                    stream,
                     crate::auth::Peer::for_replica(test_replica(2), None, true),
                     SECRET,
                     crate::auth::Listener::Raft,
                 )
                 .await
                 .unwrap();
+                let authenticated = crate::auth::AuthenticatedPeer {
+                    peer: stream.peer,
+                    binding: stream.binding,
+                };
                 let body = read_framed_bounded(&mut stream, 65_536).await.unwrap();
                 let request: SignedAdmission<ManagementRequest> =
                     decode_payload(&body, Operation::AdmissionControl).unwrap();
@@ -500,7 +504,11 @@ mod tests {
                     .unwrap();
                 if fault == 8 {
                     use tokio::io::AsyncWriteExt;
-                    stream.write_all(&65_537_u32.to_be_bytes()).await.unwrap();
+                    stream
+                        .test_raw_mut()
+                        .write_all(&65_537_u32.to_be_bytes())
+                        .await
+                        .unwrap();
                     return;
                 }
                 let record = response(
@@ -539,9 +547,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let network = client(&listener, 65_536).await;
         let server = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            crate::auth::server_bound(
-                &mut stream,
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = crate::auth::accept(
+                stream,
                 crate::auth::Peer::for_replica(
                     ReplicaId {
                         boot_nonce: [8; 32],
@@ -555,7 +563,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(stream.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
         };
         let (result, ()) = tokio::time::timeout(BUDGET * 2, async {
             tokio::join!(
@@ -580,16 +588,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let network = client(&listener, 1).await;
         let server = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            crate::auth::server_bound(
-                &mut stream,
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = crate::auth::accept(
+                stream,
                 crate::auth::Peer::for_replica(test_replica(2), None, true),
                 SECRET,
                 crate::auth::Listener::Raft,
             )
             .await
             .unwrap();
-            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(stream.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
         };
         let (result, ()) = tokio::time::timeout(BUDGET * 2, async {
             tokio::join!(
@@ -611,7 +619,7 @@ mod tests {
             let server = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 if authenticated {
-                    crate::auth::server_bound(
+                    let mut stream = crate::auth::accept(
                         &mut stream,
                         crate::auth::Peer::for_replica(test_replica(2), None, true),
                         SECRET,

@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::consensus_freshness::ConsensusFreshness;
 use crate::health::LocalHealth;
 use crate::health_publication::RuntimePublisher;
+use crate::listener::test_support::released_source;
 use crate::raft::{FatalReason, KafRaft, KafStorageState, RaftControlTasks, RaftNetworkImpl};
 use futures::FutureExt;
 use tokio::sync::RwLock;
@@ -275,12 +276,15 @@ pub(in crate::cluster_test) async fn assert_restart_activation_preserves_service
             "surviving majority never recovered the stopped holder's VIP"
         );
         let surviving_bindings = bindings(&nodes).await;
-        nodes.push(
-            ServingNode::start(cfg, ListenerSource::Configured, ListenerSource::Configured).await,
-        );
+        let raft_listener = released_source(&cfg.raft_listen).await;
+        let submit = released_source(&cfg.client_submit_listen).await;
+        nodes.push(ServingNode::start(cfg, raft_listener, submit).await);
         let runtime = nodes[2].controls.runtime();
         let replacement = runtime.local_replica();
         assert_ne!(replacement, old_boot);
+        // #58: record the first admission, before healthy progress may renew its deadline.
+        assert!(advance_until(budget, async || runtime.current().is_some()).await);
+        let original_deadline = runtime.current().unwrap().check().unwrap();
         assert!(
             advance_until(budget, async || {
                 nodes[2]
@@ -301,7 +305,6 @@ pub(in crate::cluster_test) async fn assert_restart_activation_preserves_service
             !runtime.vip_activation_ready().await,
             "fixture skipped the activation pause"
         );
-        let original_deadline = runtime.current().unwrap().check().unwrap();
         let progress_before =
             nodes[2].state.read().await.node_probe_ticks[&replacement.physical_id];
         assert!(

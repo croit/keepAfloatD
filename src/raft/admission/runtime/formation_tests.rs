@@ -10,7 +10,6 @@ use crate::raft::types::test_replica;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Clone, Copy)]
@@ -82,9 +81,9 @@ impl Fixture {
         let cfg = &self.runtime.cfg;
         let local = self.runtime.local_replica();
         let fingerprint = cfg.cluster_config_fingerprint().unwrap();
-        let (mut stream, _) = listener.accept().await.unwrap();
-        crate::auth::server_bound(
-            &mut stream,
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = crate::auth::accept(
+            stream,
             Peer::for_replica(peer, None, true),
             cfg.cluster_secret.as_deref(),
             Listener::Raft,
@@ -120,15 +119,19 @@ impl Fixture {
         ) {
             return;
         }
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let authenticated = crate::auth::server_bound(
-            &mut stream,
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = crate::auth::accept(
+            stream,
             Peer::for_replica(peer, None, true),
             cfg.cluster_secret.as_deref(),
             Listener::Raft,
         )
         .await
         .unwrap();
+        let authenticated = crate::auth::AuthenticatedPeer {
+            peer: stream.peer,
+            binding: stream.binding,
+        };
         assert_eq!(authenticated.peer.replica(), Some(local));
         let request: SignedAdmission<ManagementRequest> =
             read(&mut stream, "admission_control").await;
@@ -183,7 +186,10 @@ impl Fixture {
     }
 }
 
-async fn read<T: DeserializeOwned>(stream: &mut TcpStream, tag: &str) -> T {
+async fn read<T: DeserializeOwned>(
+    stream: &mut crate::auth::Connection<TcpStream>,
+    tag: &str,
+) -> T {
     let (bytes, ()) = crate::frame::read(stream, 64 * 1024, |_| Ok(()))
         .await
         .unwrap();
@@ -192,13 +198,13 @@ async fn read<T: DeserializeOwned>(stream: &mut TcpStream, tag: &str) -> T {
     envelope.remove(tag).expect("expected protocol operation")
 }
 
-async fn write<T: Serialize>(stream: &mut TcpStream, tag: &str, payload: T) {
+async fn write<T: Serialize>(
+    stream: &mut crate::auth::Connection<TcpStream>,
+    tag: &str,
+    payload: T,
+) {
     let bytes = serde_json::to_vec(&BTreeMap::from([(tag, payload)])).unwrap();
-    stream
-        .write_all(&u32::try_from(bytes.len()).unwrap().to_be_bytes())
-        .await
-        .unwrap();
-    stream.write_all(&bytes).await.unwrap();
+    stream.write(&bytes).await.unwrap();
 }
 
 #[tokio::test]

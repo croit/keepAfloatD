@@ -1,7 +1,7 @@
 //! Shared frame reader with caller-owned allocation permits and deadlines.
 
 use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 
 #[derive(Debug)]
 pub(crate) enum ReadError {
@@ -33,24 +33,12 @@ impl ReadError {
 }
 
 pub(crate) async fn read<R, P>(
-    stream: &mut R,
+    stream: &mut crate::auth::Connection<R>,
     max_frame_bytes: u32,
     reserve: impl FnOnce(u32) -> io::Result<P>,
 ) -> Result<(Vec<u8>, P), ReadError>
 where
     R: AsyncRead + Unpin,
 {
-    let mut prefix = [0_u8; 4];
-    stream.read_exact(&mut prefix).await?;
-    let length = u32::from_be_bytes(prefix);
-    if length > max_frame_bytes {
-        return Err(ReadError::TooLarge {
-            length,
-            max_frame_bytes,
-        });
-    }
-    let permit = reserve(length)?;
-    let mut bytes = vec![0_u8; length as usize];
-    stream.read_exact(&mut bytes).await?;
-    Ok((bytes, permit))
+    stream.read(max_frame_bytes, reserve).await
 }

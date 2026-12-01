@@ -89,4 +89,33 @@ case "${output}" in
   *) echo "license inventory check did not report the expression count mismatch: ${output}" >&2; exit 1 ;;
 esac
 
+# #58: failed metadata collection must never replace the existing inventory.
+WRITE_ROOT="${TEMP_DIR}/write"
+mkdir -p "${WRITE_ROOT}/scripts/ci/test" "${WRITE_ROOT}/bin"
+cp "${CHECK}" "${WRITE_ROOT}/scripts/ci/test/third-party-licenses.sh"
+cp "${LOCK}" "${WRITE_ROOT}/Cargo.lock"
+write_inventory 2 2 1.2.3
+cp "${INVENTORY}" "${WRITE_ROOT}/THIRD_PARTY_LICENSES.md"
+cat > "${WRITE_ROOT}/bin/cargo" <<'CARGO'
+#!/bin/sh
+printf '%s\n' '{"packages":[]}'
+exit 42
+CARGO
+chmod +x "${WRITE_ROOT}/bin/cargo"
+if PATH="${WRITE_ROOT}/bin:${PATH}" "${WRITE_ROOT}/scripts/ci/test/third-party-licenses.sh" --write >"${TEMP_DIR}/write.log" 2>&1; then
+  echo "license regeneration accepted failed cargo metadata" >&2
+  exit 1
+fi
+cmp "${INVENTORY}" "${WRITE_ROOT}/THIRD_PARTY_LICENSES.md"
+
+cat > "${WRITE_ROOT}/bin/cargo" <<'CARGO'
+#!/bin/sh
+printf '%s\n' 'invalid metadata json'
+CARGO
+if PATH="${WRITE_ROOT}/bin:${PATH}" "${WRITE_ROOT}/scripts/ci/test/third-party-licenses.sh" --write >"${TEMP_DIR}/write.log" 2>&1; then
+  echo "license regeneration accepted malformed metadata" >&2
+  exit 1
+fi
+cmp "${INVENTORY}" "${WRITE_ROOT}/THIRD_PARTY_LICENSES.md"
+
 echo "Third-party license inventory regression checks passed"

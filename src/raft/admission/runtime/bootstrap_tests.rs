@@ -276,3 +276,52 @@ async fn an_admission_the_supervisor_did_not_take_is_reported_again() {
         "retried once after the failed send, then done"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn runtime_withdrawal_replaces_readiness_and_suppresses_later_reports() {
+    let (runtime, _) = admitted_learner().await;
+    *runtime.bootstrap_join.lock().unwrap() = None;
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let record = reported.clone();
+    runtime.report_status_with(Arc::new(move |status| {
+        record.lock().unwrap().push(status);
+        true
+    }));
+    runtime.report_admission_once_voting();
+    assert!(runtime.withdraw_admission_status());
+    runtime.report_admission_once_voting();
+    assert_eq!(
+        *reported.lock().unwrap(),
+        ["admitted", "awaiting admission"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawal_before_promotion_prevents_late_old_runtime_readiness() {
+    let (runtime, _) = admitted_learner().await;
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let record = reported.clone();
+    runtime.report_status_with(Arc::new(move |status| {
+        record.lock().unwrap().push(status);
+        true
+    }));
+    assert!(runtime.withdraw_admission_status());
+    *runtime.bootstrap_join.lock().unwrap() = None;
+    runtime.report_admission_once_voting();
+    assert_eq!(*reported.lock().unwrap(), ["awaiting admission"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_withdrawal_is_reported_and_cannot_readvertise_readiness() {
+    let (runtime, _) = admitted_learner().await;
+    *runtime.bootstrap_join.lock().unwrap() = None;
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let record = reported.clone();
+    runtime.report_status_with(Arc::new(move |status| {
+        record.lock().unwrap().push(status);
+        false
+    }));
+    assert!(!runtime.withdraw_admission_status());
+    runtime.report_admission_once_voting();
+    assert_eq!(*reported.lock().unwrap(), ["awaiting admission"]);
+}

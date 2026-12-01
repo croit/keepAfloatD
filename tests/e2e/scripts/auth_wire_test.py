@@ -17,8 +17,8 @@ class AuthenticationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 auth.receive(b, 1, 1, 2)
 
-    def test_requires_version_three_and_exact_boot_field(self):
-        self.assertEqual(auth.VERSION, 3)
+    def test_requires_version_four_and_exact_boot_field(self):
+        self.assertEqual(auth.VERSION, 4)
         self.assertEqual(auth.HELLO.size, 110)
 
     def test_boot_presence_is_canonical_and_every_byte_is_authenticated(self):
@@ -93,10 +93,10 @@ class AuthenticationTests(unittest.TestCase):
                     result.append(auth.server(b, 2, b"test-key", listener))
                 worker = threading.Thread(target=accept)
                 worker.start()
-                self.assertEqual(auth.client(a, 1, 2, b"test-key", listener), 2)
+                self.assertEqual(auth.client(a, 1, 2, b"test-key", listener).peer, 2)
                 worker.join(2)
                 self.assertFalse(worker.is_alive())
-                self.assertEqual(result, [1])
+                self.assertEqual([connection.peer for connection in result], [1])
 
     def test_transcript_role_and_nonce_binding(self):
         with patch.object(auth.secrets, "token_bytes", return_value=bytes([1]) * 32):
@@ -104,7 +104,7 @@ class AuthenticationTests(unittest.TestCase):
         with patch.object(auth.secrets, "token_bytes", return_value=bytes([2]) * 32):
             server = auth.hello(2, 1, 1, 2)
         tag = auth.proof(b"test-key", 1, client, server)
-        self.assertEqual(tag.hex(), "d7ea2643ac34c4c244ab7f3aef92bb05b505edd9267fca83286fe456050635f7")
+        self.assertEqual(tag.hex(), "d683db6cdba3047d7f89a3e27f3e8704c3e6c90da97651f0e76d32300c8dd5b9")
         for role in (2, 3):
             self.assertNotEqual(tag, auth.proof(b"test-key", role, client, server))
         for offset in range(len(client)):
@@ -122,6 +122,83 @@ class AuthenticationTests(unittest.TestCase):
                 auth.server(b, 2, b"test-key")
         with self.assertRaises(ValueError):
             auth.proof(b"", 1, b"", b"")
+
+
+class RecordTests(unittest.TestCase):
+    KEY = b"record-test-key-0123456789abcdef0123456789"
+
+    def connection(self, stream, initiator=True, **changes):
+        options = dict(peer=2, secret=self.KEY, listener=1,
+                       binding=bytes([7]) * 32, initiator=initiator)
+        options.update(changes)
+        return auth.Connection(stream, **options)
+
+    def vector(self, payload=b"{}"):
+        from unittest.mock import Mock
+        stream = Mock()
+        self.connection(stream).send_frame(payload)
+        return stream.sendall.call_args.args[0]
+
+    def test_rust_record_vector(self):
+        self.assertEqual(self.vector().hex(),
+            "0000000200000000000000007b7d"
+            "e597c303a21d4cf541c52ec0097a54fcecce49df85102d9c8c39aaf4c743e775")
+
+    def test_records_both_directions_and_sequences(self):
+        a, b = socket.socketpair()
+        with a, b:
+            a.settimeout(1)
+            b.settimeout(1)
+            client, server = self.connection(a), self.connection(b, False)
+            for payload in (b"", b"{}", b"next"):
+                client.send_frame(payload)
+                self.assertEqual(server.read_frame(4), payload)
+                server.send_frame(payload)
+                self.assertEqual(client.read_frame(4), payload)
+
+    def test_tamper_replay_and_context_fail_closed(self):
+        vector = self.vector()
+        cases = []
+        for offset in (3, 4, 12, len(vector) - 1):
+            changed = bytearray(vector)
+            changed[offset] ^= 1
+            cases.append((bytes(changed), {}))
+        for options in (dict(secret=b"wrong"), dict(listener=2),
+                        dict(binding=bytes(32)), dict(initiator=True)):
+            cases.append((vector, options))
+        for frame, options in cases:
+            a, b = socket.socketpair()
+            with a, b:
+                a.settimeout(.1)
+                b.settimeout(.1)
+                a.sendall(frame)
+                a.shutdown(socket.SHUT_WR)
+                receiver = self.connection(b, **(dict(initiator=False) | options))
+                with self.assertRaises((ValueError, EOFError)):
+                    receiver.read_frame(16)
+                with self.assertRaises(ValueError):
+                    receiver.send_frame(b"x")
+        a, b = socket.socketpair()
+        with a, b:
+            a.sendall(vector + vector)
+            receiver = self.connection(b, False)
+            self.assertEqual(receiver.read_frame(2), b"{}")
+            with self.assertRaises(ValueError):
+                receiver.read_frame(2)
+
+    def test_cap_and_counter_exhaustion(self):
+        from unittest.mock import Mock
+        stream = Mock()
+        stream.recv.return_value = (4097).to_bytes(4, "big")
+        receiver = self.connection(stream, False)
+        with self.assertRaises(ValueError):
+            receiver.read_frame(4096)
+        stream.recv.assert_called_once_with(4)
+        sender = self.connection(Mock())
+        sender.send_sequence = 2 ** 64 - 1
+        with self.assertRaises(ValueError):
+            sender.send_frame(b"x")
+        sender.stream.sendall.assert_not_called()
 
 
 if __name__ == "__main__":

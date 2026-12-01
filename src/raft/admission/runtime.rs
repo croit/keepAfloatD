@@ -102,16 +102,30 @@ impl RuntimeDriver {
             .bootstrap_join
             .lock()
             .map_or(true, |join| join.is_some());
-        if joining
-            || self.authority.current().is_none()
-            || self.admission_reported.load(Ordering::SeqCst)
-        {
+        if joining || self.authority.current().is_none() {
+            return;
+        }
+        let report = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.admission_reported.load(Ordering::SeqCst) {
             return;
         }
         // A report the supervisor did not take is tried again on the next renewal round.
-        if self.report_status(crate::systemd_status::ADMITTED) {
+        if report(crate::systemd_status::ADMITTED) {
             self.admission_reported.store(true, Ordering::SeqCst);
         }
+    }
+
+    pub(crate) fn withdraw_admission_status(&self) -> bool {
+        let report = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // #51: serialize withdrawal with in-flight readiness and disable later old-runtime reports.
+        self.admission_reported.store(true, Ordering::SeqCst);
+        report(crate::systemd_status::AWAITING_ADMISSION)
     }
 
     fn report_status(&self, status: &'static str) -> bool {

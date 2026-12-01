@@ -179,12 +179,28 @@ crash_supervisor_fixture() {
     case "${operation}" in
       show)
         [[ "${crash_mode}" != show-failure ]] || return 1
-        for key in Restart ExecStopPost MainPID ControlPID ActiveState; do
+        for key in Restart ExecStopPost MainPID ControlPID ActiveState InvocationID \
+          ExecMainPID ExecMainCode ExecMainStatus; do
           [[ " $* " == *" --property=${key} "* ]] || continue
           case "${key}" in
             Restart|ExecStopPost) line="$(grep "^${key}=" "${fixture}/settings")" ;;
             MainPID) if [[ -e "${fixture}/active" || "${crash_mode}" == remaining-main ]]; then line=MainPID=42; else line=MainPID=0; fi ;;
             ControlPID) if [[ "${crash_mode}" == remaining-control ]]; then line=ControlPID=43; else line=ControlPID=0; fi ;;
+            InvocationID)
+              line=InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+              if [[ "${crash_mode}" == changed-invocation && -e "${fixture}/killed" ]]; then
+                line=InvocationID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+              fi ;;
+            ExecMainPID)
+              if [[ "${crash_mode}" == wrong-exec-pid ]]; then line=ExecMainPID=43
+              else line=ExecMainPID=42; fi ;;
+            ExecMainCode)
+              if [[ "${crash_mode}" == wrong-exit-code ]]; then line=ExecMainCode=1
+              elif [[ "${crash_mode}" == pending-main-exit && ! -e "${fixture}/waited" ]]; then line=ExecMainCode=0
+              else line=ExecMainCode=2; fi ;;
+            ExecMainStatus)
+              if [[ "${crash_mode}" == wrong-exit-signal ]]; then line=ExecMainStatus=15
+              else line=ExecMainStatus=9; fi ;;
             ActiveState)
               if [[ "${crash_mode}" == unknown-state ]]; then line=ActiveState=unknown
               elif [[ -e "${fixture}/active" ]]; then line=ActiveState=active
@@ -195,12 +211,19 @@ crash_supervisor_fixture() {
           if [[ " $* " == *' --value '* ]]; then printf '%s\n' "${line#*=}"; else printf '%s\n' "${line}"; fi
         done ;;
       kill)
-        [[ " $* " == *' --signal=SIGKILL '* && " $* " == *' --kill-who=all '* ]] || return 64
+        [[ " $* " == *' --signal=SIGKILL '* && \
+          ( " $* " == *' --kill-who=all '* || " $* " == *' --kill-who=main '* ) ]] || return 64
         [[ "${crash_mode}" != interrupted ]] || kill -TERM "${BASHPID}"
         [[ "${crash_mode}" != kill-failure ]] || return 1
+        if [[ "${crash_mode}" == auxiliary-kill-io && " $* " == *' --kill-who=all '* ]]; then
+          rm -f "${fixture}/active"
+          touch "${fixture}/killed"
+          return 1
+        fi
         grep -Fxq 'ExecStopPost=' "${fixture}/settings" || rm -f "${fixture}/orphan"
         grep -Fxq 'Restart=no' "${fixture}/settings" || touch "${fixture}/restarted"
-        rm -f "${fixture}/active" ;;
+        rm -f "${fixture}/active"
+        touch "${fixture}/killed" ;;
       stop)
         [[ "${crash_mode}" != stop-failure ]] || return 1
         [[ "${crash_mode}" != still-active ]] || touch "${fixture}/active" ;;
@@ -208,7 +231,8 @@ crash_supervisor_fixture() {
       *) return 64 ;;
     esac
   }
-  export -f systemctl
+  sleep() { touch "${fixture}/waited"; SECONDS=$((SECONDS + 1)); }
+  export -f systemctl sleep
 }
 
 crash_retains_orphans_and_restores_supervision() (
@@ -220,6 +244,14 @@ crash_retains_orphans_and_restores_supervision() (
     ! -e "${fixture}/restarted" ]] || return 1
   [[ "$(<"${fixture}/settings")" == $'Restart=on-failure\nExecStopPost=cleanup' ]] || return 1
   [[ -z "$(find "${fixture}/systemd" -mindepth 1 -print)" ]]
+)
+
+crash_waits_for_confirmed_main_exit() (
+  local fixture
+  crash_supervisor_fixture
+  crash_mode=pending-main-exit
+  kafd_kill fixture-node || return 1
+  [[ -e "${fixture}/waited" ]]
 )
 
 crash_restores_supervision_after_failure() (
@@ -371,6 +403,46 @@ failed_soak_capture_does_not_mutate_the_cluster() (
   SOAK_CONFIG_BACKED_UP=1
   cleanup_soak || return 1
   [[ "$(<"${calls}")" == $'heal\nhealth\nrestore\nreform\nwait' ]]
+)
+
+d23_protocol_preflight_is_read_only() (
+  local fixture mode="${1:?}" status=0
+  fixture="$(mktemp -d)"
+  trap 'rm -rf "${fixture}"' EXIT
+  mkdir "${fixture}/scenarios"
+  cp "${HERE}/scenarios/D23_crash_removed_vip_cleanup.sh" "${fixture}/scenarios/"
+  node_sh() {
+    printf 'read\n' >> "${fixture}/reads"
+    [[ "${mode}:$1" != transport:second ]] || return 255
+    case "${mode}:$1" in
+      collision-first:first|collision-middle:second) printf '245\n' ;;
+      invalid:second) printf 'invalid\n' ;;
+      range:second) printf '256\n' ;;
+      default:*|default-collision:*) ;;
+      *) printf '246\n' ;;
+    esac
+  }
+  backup_cluster_configs() { printf 'backup\n' >> "${fixture}/effects"; exit 91; }
+  scenario_start() { :; }
+  scenario_end() { exit 1; }
+  evid() { printf '%s\n' "$*"; }
+  printf '%s\n' 'set -Euo pipefail' \
+    'NODE_IPS=(first second third)' 'NODE_INSTANCES=(first second third)' \
+    'MUTATION_TEST_VIP=198.51.100.220' 'OWNERSHIP_ADMIN_VIP=198.51.100.221' \
+    'OWNERSHIP_FOREIGN_VIP=198.51.100.222' 'OWNERSHIP_FOREIGN_PROTOCOL=245' \
+    '[[ "$mode" != default-collision ]] || OWNERSHIP_FOREIGN_PROTOCOL=246' \
+    "$(declare -f node_sh instance_for_ip backup_cluster_configs scenario_start scenario_end evid \
+      scenario_unexpected_error install_scenario_error_guard)" \
+    'install_scenario_error_guard' > "${fixture}/scenario.sh"
+  export fixture mode
+  bash "${fixture}/scenarios/D23_crash_removed_vip_cleanup.sh" > "${fixture}/output" 2>&1 || status=$?
+  if [[ "${mode}" == valid || "${mode}" == default ]]; then
+    [[ "${status}" == 91 && "$(<"${fixture}/effects")" == backup && \
+      "$(wc -l < "${fixture}/reads")" -eq 3 ]]
+  else
+    [[ "${status}" == 1 && ! -e "${fixture}/effects" ]] &&
+      grep -q 'ownership protocol preflight failed; recovery was not started' "${fixture}/output"
+  fi
 )
 
 standalone_scenario_capture_is_safe() (
@@ -649,6 +721,11 @@ assert "API request arguments remain separate" api_request_arguments_remain_sepa
 assert "example preserves environment credentials" example_preserves_environment_credentials
 assert "hard kill targets one unit and propagates failures" hard_kill_is_scoped_and_propagates_failure
 assert "hard crash retains orphans and restores supervision" crash_retains_orphans_and_restores_supervision
+assert "main-process crash avoids auxiliary cgroup kill errors" crash_retains_orphans_and_restores_supervision auxiliary-kill-io
+assert "main-process crash waits for signal acknowledgement" crash_waits_for_confirmed_main_exit
+for crash_proof in wrong-exec-pid wrong-exit-code wrong-exit-signal changed-invocation; do
+  assert "main-process crash rejects ${crash_proof}" crash_restores_supervision_after_failure "${crash_proof}"
+done
 assert "hard crash also accepts an inactive stopped unit" crash_retains_orphans_and_restores_supervision inactive
 for crash_failure in write-failure reload-failure override-ignored show-failure kill-failure stop-failure \
   still-active remaining-main remaining-control unknown-state interrupted; do
@@ -662,6 +739,9 @@ done
 assert "hard crash rejects symlinked overrides" crash_rejects_symlinked_override_directory
 assert "D16 rejects legacy framing without rolling old binaries" d16_activation_evidence_fails_closed
 assert "final audit requires a campaign start" final_audit_requires_a_campaign_start
+for protocol_mode in collision-first collision-middle default-collision invalid range transport valid default; do
+  assert "D23 protocol preflight: ${protocol_mode}" d23_protocol_preflight_is_read_only "${protocol_mode}"
+done
 assert "failed backup removes only its own captures" failed_backup_removes_only_its_own_captures
 assert "successful backup restores every original" successful_backup_restores_every_original
 assert "failed backup rolls back under errexit" failed_backup_rolls_back_with_errexit

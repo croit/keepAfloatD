@@ -23,21 +23,25 @@ enum ManagementEnvelope<T> {
 }
 
 async fn proxy_management(
-    mut client: TcpStream,
+    client: TcpStream,
     upstream: u16,
     target: ReplicaId,
 ) -> anyhow::Result<()> {
     if client.peek(&mut [0_u8; 1]).await? == 0 {
         return Ok(());
     }
-    let authenticated = crate::auth::server_bound(
-        &mut client,
+    let mut client = crate::auth::accept(
+        client,
         crate::auth::Peer::for_replica(target, None, true),
         Some(PROXY_SECRET),
         crate::auth::Listener::Raft,
     )
     .await
     .context("read proxy request authentication")?;
+    let authenticated = crate::auth::AuthenticatedPeer {
+        peer: client.peer,
+        binding: client.binding,
+    };
     let peer = authenticated
         .peer
         .replica()
@@ -55,12 +59,11 @@ async fn proxy_management(
         target,
         authenticated.binding,
     )?;
-    let (mut client_read, mut client_write) = client.split();
     let mut trailing = [0; 1];
-    tokio::select! {
+    let reply = tokio::select! {
         biased;
-        closed = client_read.read(&mut trailing) => {
-            match closed {
+        closed = client.test_raw().peek(&mut trailing) => {
+            return match closed {
                 Ok(0) => Ok(()),
                 Err(error) if peer_disconnected(&error) => Ok(()),
                 Ok(_) => anyhow::bail!("unexpected trailing proxy request"),
@@ -68,14 +71,14 @@ async fn proxy_management(
             }
         }
         result = async {
-            let mut server = test_cluster_connect(upstream).await?;
-            let upstream = crate::auth::client_bound(
-                &mut server,
+            let server = test_cluster_connect(upstream).await?;
+            let mut server = crate::auth::connect(server,
                 crate::auth::Peer::for_replica(peer, None, true),
                 target.physical_id,
                 Some(PROXY_SECRET),
                 crate::auth::Listener::Raft,
             ).await?;
+            let upstream = crate::auth::AuthenticatedPeer { peer: server.peer, binding: server.binding };
             anyhow::ensure!(upstream.peer.replica() == Some(target), "upstream boot changed");
             let forwarded = SignedAdmission::sign(
                 Some(PROXY_SECRET), REQUEST_ROLE, peer, target,
@@ -92,26 +95,25 @@ async fn proxy_management(
                 Some(PROXY_SECRET), RESPONSE_ROLE, target, peer,
                 authenticated.binding, response.payload,
             )?;
-            write_proxy_response(&mut client_write, &serde_json::to_vec(&ManagementEnvelope::Control(reply))?).await
-        } => result,
-    }
+            Ok::<_, anyhow::Error>(serde_json::to_vec(&ManagementEnvelope::Control(reply))?)
+        } => result?,
+    };
+    write_proxy_response(&mut client, &reply).await
 }
 
-async fn read_frame(stream: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
-    let size = stream.read_u32().await?;
-    anyhow::ensure!(size <= 4096, "oversized test submit frame");
-    let mut body = vec![0; size as usize];
-    stream.read_exact(&mut body).await?;
+async fn read_frame(stream: &mut crate::auth::Connection<TcpStream>) -> anyhow::Result<Vec<u8>> {
+    let (body, ()) = stream
+        .read(4096, |_| Ok(()))
+        .await
+        .map_err(crate::frame::ReadError::into_io)?;
     Ok(body)
 }
 
 async fn write_frame(
-    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    stream: &mut crate::auth::Connection<impl tokio::io::AsyncWrite + Unpin>,
     body: &[u8],
 ) -> std::io::Result<()> {
-    stream.write_u32(body.len() as u32).await?;
-    stream.write_all(body).await?;
-    Ok(())
+    stream.write(body).await
 }
 
 fn peer_disconnected(error: &std::io::Error) -> bool {
@@ -122,7 +124,7 @@ fn peer_disconnected(error: &std::io::Error) -> bool {
 }
 
 async fn write_proxy_response(
-    client: &mut (impl tokio::io::AsyncWrite + Unpin),
+    client: &mut crate::auth::Connection<impl tokio::io::AsyncWrite + Unpin>,
     reply: &[u8],
 ) -> anyhow::Result<()> {
     match write_frame(client, reply).await {
@@ -162,14 +164,14 @@ async fn proxy_rejects_a_truncated_request() {
 }
 
 async fn start_proxy() -> (
-    TcpStream,
+    crate::auth::Connection<TcpStream>,
     TcpListener,
     tokio::task::JoinHandle<anyhow::Result<()>>,
     [u8; 32],
 ) {
     let listener = TcpListener::bind((CLUSTER_TEST_ADDR, 0)).await.unwrap();
     let upstream = TcpListener::bind((CLUSTER_TEST_ADDR, 0)).await.unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+    let client = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
     let (server, _) = listener.accept().await.unwrap();
@@ -181,8 +183,8 @@ async fn start_proxy() -> (
         )
         .await?
     });
-    let authenticated = crate::auth::client_bound(
-        &mut client,
+    let client = crate::auth::connect(
+        client,
         crate::auth::Peer::for_replica(crate::raft::types::test_replica(1), None, true),
         2,
         Some(PROXY_SECRET),
@@ -190,12 +192,16 @@ async fn start_proxy() -> (
     )
     .await
     .unwrap();
+    let authenticated = crate::auth::AuthenticatedPeer {
+        peer: client.peer,
+        binding: client.binding,
+    };
     (client, upstream, proxy, authenticated.binding)
 }
 
 async fn start_forwarded_proxy() -> (
-    TcpStream,
-    TcpStream,
+    crate::auth::Connection<TcpStream>,
+    crate::auth::Connection<TcpStream>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
     [u8; 32],
     [u8; 32],
@@ -219,15 +225,19 @@ async fn start_forwarded_proxy() -> (
     )
     .await
     .unwrap();
-    let (mut server, _) = upstream.accept().await.unwrap();
-    let authenticated = crate::auth::server_bound(
-        &mut server,
+    let (server, _) = upstream.accept().await.unwrap();
+    let mut server = crate::auth::accept(
+        server,
         crate::auth::Peer::for_replica(crate::raft::types::test_replica(2), None, true),
         Some(PROXY_SECRET),
         crate::auth::Listener::Raft,
     )
     .await
     .unwrap();
+    let authenticated = crate::auth::AuthenticatedPeer {
+        peer: server.peer,
+        binding: server.binding,
+    };
     let ManagementEnvelope::Control(forwarded): ManagementEnvelope<
         SignedAdmission<ManagementRequest>,
     > = serde_json::from_slice(&read_frame(&mut server).await.unwrap()).unwrap();
@@ -266,7 +276,7 @@ fn management_reply(binding: [u8; 32]) -> SignedAdmission<ManagementResponse> {
 #[tokio::test]
 async fn proxy_cancels_forwarding_when_a_complete_request_is_abandoned() {
     let (mut client, mut server, proxy, _, _) = start_forwarded_proxy().await;
-    client.shutdown().await.unwrap();
+    client.test_raw_mut().shutdown().await.unwrap();
     drop(client);
 
     proxy
@@ -274,10 +284,13 @@ async fn proxy_cancels_forwarding_when_a_complete_request_is_abandoned() {
         .unwrap()
         .expect("proxy kept awaiting upstream after its client cancelled the complete request");
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0; 1]))
-            .await
-            .unwrap()
-            .unwrap(),
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            server.test_raw_mut().read(&mut [0; 1])
+        )
+        .await
+        .unwrap()
+        .unwrap(),
         0,
         "cancelled forwarding must close its upstream connection",
     );
@@ -286,17 +299,20 @@ async fn proxy_cancels_forwarding_when_a_complete_request_is_abandoned() {
 #[tokio::test]
 async fn proxy_cancels_forwarding_when_a_complete_request_is_reset() {
     let (client, mut server, proxy, _, _) = start_forwarded_proxy().await;
-    client.set_zero_linger().unwrap();
+    client.test_raw().set_zero_linger().unwrap();
     drop(client);
     proxy
         .await
         .unwrap()
         .expect("reset client must cancel forwarding");
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0; 1]))
-            .await
-            .unwrap()
-            .unwrap(),
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            server.test_raw_mut().read(&mut [0; 1])
+        )
+        .await
+        .unwrap()
+        .unwrap(),
         0,
     );
 }
@@ -347,7 +363,7 @@ async fn proxy_rejects_unverified_management_responses() {
         .unwrap();
         let error = proxy.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("mismatch"), "{error}");
-        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(client.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
     }
 }
 
@@ -376,14 +392,14 @@ async fn proxy_rejects_a_signed_response_for_another_challenge() {
         error.to_string().contains("upstream challenge changed"),
         "{error}"
     );
-    assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+    assert_eq!(client.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
 }
 
 #[tokio::test]
 async fn proxy_rejects_a_truncated_upstream_response() {
     let (_client, mut server, proxy, _, _) = start_forwarded_proxy().await;
-    server.write_all(&[0, 0]).await.unwrap();
-    server.shutdown().await.unwrap();
+    server.test_raw_mut().write_all(&[0, 0]).await.unwrap();
+    server.test_raw_mut().shutdown().await.unwrap();
     let error = proxy.await.unwrap().unwrap_err();
     assert!(
         error.to_string().contains("read upstream proxy response"),
@@ -394,7 +410,7 @@ async fn proxy_rejects_a_truncated_upstream_response() {
 #[tokio::test]
 async fn proxy_rejects_trailing_request_data() {
     let (mut client, _server, proxy, _, _) = start_forwarded_proxy().await;
-    client.write_all(&[1]).await.unwrap();
+    client.test_raw_mut().write_all(&[1]).await.unwrap();
     let error = proxy.await.unwrap().unwrap_err();
     assert!(
         error
@@ -408,11 +424,15 @@ async fn proxy_rejects_trailing_request_data() {
 async fn proxy_rejects_incomplete_authenticated_frames() {
     for reset in [false, true] {
         let (mut client, _upstream, proxy, _) = start_proxy().await;
-        client.write_all(&[0, 0, 0, 10, b'{']).await.unwrap();
+        client
+            .test_raw_mut()
+            .write_all(&[0, 0, 0, 10, b'{'])
+            .await
+            .unwrap();
         if reset {
-            client.set_zero_linger().unwrap();
+            client.test_raw().set_zero_linger().unwrap();
         } else {
-            client.shutdown().await.unwrap();
+            client.test_raw_mut().shutdown().await.unwrap();
         }
         drop(client);
         let error = proxy.await.unwrap().unwrap_err();
@@ -431,7 +451,7 @@ async fn proxy_rejects_malformed_authenticated_json() {
 #[tokio::test]
 async fn proxy_preserves_upstream_resets() {
     let (_client, server, proxy, _, _) = start_forwarded_proxy().await;
-    server.set_zero_linger().unwrap();
+    server.test_raw().set_zero_linger().unwrap();
     drop(server);
     let error = proxy.await.unwrap().unwrap_err();
     assert!(
@@ -484,15 +504,19 @@ async fn proxy_cancels_if_client_disconnects_during_response_write() {
         std::io::ErrorKind::BrokenPipe,
         std::io::ErrorKind::ConnectionReset,
     ] {
-        let mut client = DisconnectingReplyWriter {
+        let client = DisconnectingReplyWriter {
             written: Vec::new(),
             error,
         };
+        let mut client = crate::auth::test_connection(client, true);
         let reply = br#"{"ok":true,"message":""}"#;
         write_proxy_response(&mut client, reply)
             .await
             .expect("disconnect after the response header must cancel the reply");
-        assert_eq!(client.written, (reply.len() as u32).to_be_bytes());
+        assert_eq!(
+            client.test_raw().written,
+            (reply.len() as u32).to_be_bytes()
+        );
     }
 }
 
@@ -504,10 +528,11 @@ async fn proxy_preserves_other_response_write_errors() {
         std::io::ErrorKind::TimedOut,
         std::io::ErrorKind::UnexpectedEof,
     ] {
-        let mut client = DisconnectingReplyWriter {
+        let client = DisconnectingReplyWriter {
             written: Vec::new(),
             error,
         };
+        let mut client = crate::auth::test_connection(client, true);
         let error_returned = write_proxy_response(&mut client, b"reply")
             .await
             .unwrap_err();
@@ -582,9 +607,7 @@ async fn health_loop_characterization_notifies_master_then_fault() {
         cluster.config(0, &[]).raft_listen.replace(':', "-")
     ));
     tokio::fs::create_dir(&directory).await.unwrap();
-    let flag = directory.join("healthy");
     let script = directory.join("notify.sh");
-    tokio::fs::write(&flag, b"").await.unwrap();
     tokio::fs::write(
         &script,
         "#!/bin/sh\nprintf '%s %s %s\\n' \"$1\" \"$2\" \"$3\" >> \"$0.log\"\n",
@@ -595,13 +618,6 @@ async fn health_loop_characterization_notifies_master_then_fault() {
         .await
         .unwrap();
     let mut cfg = (*cluster.config(0, &vips)).clone();
-    cfg.health.command = vec![
-        "/bin/sh".into(),
-        "-c".into(),
-        "test -f \"$1\"".into(),
-        "health".into(),
-        flag.to_str().unwrap().into(),
-    ];
     cfg.notify = Some(script.to_str().unwrap().into());
     cfg.dry_run = false;
     let cfg = Arc::new(cfg);
@@ -609,7 +625,9 @@ async fn health_loop_characterization_notifies_master_then_fault() {
     let table = Arc::new(cfg.sorted_vips());
     let local = LocalVip::new(true);
     let (stop, stopped) = oneshot::channel();
-    let daemon = tokio::spawn(run_with_listeners(
+    // #45: virtual startup must not race OS scheduling of a real health subprocess.
+    let probe = ControlledProbe::new(true);
+    let daemon = tokio::spawn(crate::run_with_probe(
         cfg,
         table,
         local.clone(),
@@ -618,6 +636,7 @@ async fn health_loop_characterization_notifies_master_then_fault() {
         },
         cluster.take_raft(0),
         cluster.take_submit(0),
+        probe.clone(),
     ));
     assert!(
         advance_until(budget, async || local
@@ -632,7 +651,7 @@ async fn health_loop_characterization_notifies_master_then_fault() {
         wait_notifications(&log, address, &["MASTER".into()])
             .await
             .unwrap();
-        tokio::fs::remove_file(&flag).await.unwrap();
+        probe.set(false);
         wait_notifications(&log, address, &["MASTER".into(), "FAULT".into()])
             .await
             .unwrap();
@@ -790,7 +809,7 @@ async fn daemon_terminal_admission_expiry_cleans_an_acquired_vip_without_rebindi
         cfg.clone(),
         Arc::new(cfg.sorted_vips()),
         local.clone(),
-        std::future::pending(),
+        std::future::pending::<()>(),
         cluster.take_raft(0),
         cluster.take_submit(0),
         probe.clone(),

@@ -182,11 +182,40 @@ impl RuntimeDriver {
                     pending.learner_applied = Some(applied);
                 }
                 session.check()?;
-                {
+                let observed = {
                     let state = self.state.read().await;
                     anyhow::ensure!(
                         state.prepared_join.as_ref() == Some(&pending),
                         "learner acknowledgement is not committed locally"
+                    );
+                    state.last_membership.clone()
+                };
+                let joint = vec![
+                    pending.plan.previous_voters.clone(),
+                    pending.plan.next_voters.clone(),
+                ];
+                let current = observed.membership();
+                if current.get_joint_config() == &vec![pending.plan.previous_voters.clone()] {
+                    // #58: OpenRaft may skip joint consensus for intersecting
+                    // majorities. Our diskless admission requires this committed barrier.
+                    let nodes = current
+                        .nodes()
+                        .map(|(id, node)| (*id, node.clone()))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    let proposed = openraft::Membership::new(joint, nodes)?;
+                    raft.append_membership(
+                        proposed,
+                        openraft::EntryPayload::Blank,
+                        [openraft::raft::Precondition::LastMembershipLogId {
+                            last_membership_log_id: *observed.log_id(),
+                        }],
+                    )
+                    .await?;
+                    session.check()?;
+                } else {
+                    anyhow::ensure!(
+                        current.get_joint_config() == &joint,
+                        "promotion requires the prepared previous or joint membership"
                     );
                 }
                 raft.change_membership(pending.plan.next_voters.clone(), false)

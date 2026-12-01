@@ -130,6 +130,7 @@ async fn start_raft_runtime(
         cfg.effective_failback_delay_ticks(),
     );
     tracing::info!(
+        cleanup_batch_size = crate::vip::CLEANUP_CONCURRENCY,
         quarantine_ms = timing.restart_quarantine().as_millis(),
         vip_activation_ms = (timing.startup_vip_delay()? - timing.restart_quarantine()).as_millis(),
         startup_safety_wait_ms = timing.startup_vip_delay()?.as_millis(),

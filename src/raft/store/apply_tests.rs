@@ -16,7 +16,7 @@ use openraft::storage::{
     IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
 };
 use openraft::testing::log_id;
-use openraft::{BasicNode, EntryPayload, LogId, Membership, OptionalSend, SnapshotMeta, Vote};
+use openraft::{EntryPayload, LogId, Membership, OptionalSend, SnapshotMeta, Vote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor};
 use std::net::{IpAddr, Ipv4Addr};
@@ -348,7 +348,7 @@ fn lid(term: u64, index: u64) -> LogIdOf<TypeConfig> {
 
 fn log_entry(
     index: u64,
-    payload: EntryPayload<KafRequest, ReplicaId, BasicNode>,
+    payload: openraft::alias::EntryPayloadOf<TypeConfig>,
 ) -> EntryOf<TypeConfig> {
     EntryOf::<TypeConfig>::new(lid(1, index), payload)
 }

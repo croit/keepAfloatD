@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test(start_paused = true)]
 async fn concurrent_healthy_publishers_keep_progress_applying() {
-    let mut cluster = ClusterFixture::bind(3).await;
+    let mut cluster = ClusterFixture::bind_for_restart(3).await;
     let mut nodes = Vec::new();
     for index in 0..3 {
         let mut cfg = cluster.config(index, &[]);
@@ -63,7 +63,7 @@ async fn concurrent_healthy_publishers_keep_progress_applying() {
 
 #[tokio::test(start_paused = true)]
 async fn healthy_follower_applies_progress_with_a_heartbeat_longer_than_rpc_budget() {
-    let mut cluster = ClusterFixture::bind(3).await;
+    let mut cluster = ClusterFixture::bind_for_restart(3).await;
     let mut nodes = Vec::new();
     for index in 0..3 {
         let mut cfg = cluster.config(index, &[]);

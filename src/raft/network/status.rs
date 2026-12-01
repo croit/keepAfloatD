@@ -61,10 +61,10 @@ pub(in crate::raft) async fn probe_peer_status(
     budget: Duration,
 ) -> anyhow::Result<ClusterStatusResponse> {
     let io = async {
-        let mut stream = connect_from_advertised(&cfg.raft_listen, address).await?;
+        let stream = connect_from_advertised(&cfg.raft_listen, address).await?;
         // Discovery authenticates independently of configuration and epoch compatibility.
-        let authenticated = write_handshake(
-            &mut stream,
+        let mut stream = write_handshake(
+            stream,
             cfg.node_id,
             target_id,
             cfg.cluster_secret.as_deref(),
@@ -84,7 +84,7 @@ pub(in crate::raft) async fn probe_peer_status(
         write_framed(&mut stream, &body).await?;
         let resp_buf = read_framed_bounded(&mut stream, STATUS_FRAME_MAX_BYTES).await?;
         let mut response: ClusterStatusResponse = decode_payload(&resp_buf, Operation::Status)?;
-        response.replica = authenticated.replica();
+        response.replica = stream.peer.replica();
         Ok(response)
     };
     tokio::time::timeout(budget, io).await.map_err(|error| {

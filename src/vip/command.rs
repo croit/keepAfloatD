@@ -13,6 +13,13 @@ pub(super) trait CommandRunner: Send + Sync {
         timeout: Duration,
     ) -> BoxFuture<'a, io::Result<ExitStatus>>;
 
+    fn status_until<'a>(
+        &'a self,
+        command: &'a mut Command,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> BoxFuture<'a, io::Result<ExitStatus>>;
+
     fn output<'a>(
         &'a self,
         command: &'a mut Command,
@@ -35,6 +42,20 @@ impl CommandRunner for SystemCommandRunner {
             command,
             timeout,
             &self.children,
+        ))
+    }
+
+    fn status_until<'a>(
+        &'a self,
+        command: &'a mut Command,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> BoxFuture<'a, io::Result<ExitStatus>> {
+        Box::pin(crate::process::run_status_tracked_until(
+            command,
+            timeout,
+            &self.children,
+            deadline.into_std(),
         ))
     }
 

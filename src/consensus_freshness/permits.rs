@@ -103,6 +103,9 @@ impl Permit {
 }
 
 impl AcquirePermit {
+    pub(crate) fn deadline(&self) -> Instant {
+        self.0.deadline
+    }
     pub(crate) fn stamp(&self) -> RetentionStamp {
         self.0.stamp.clone()
     }

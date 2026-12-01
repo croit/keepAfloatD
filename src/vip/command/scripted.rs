@@ -158,6 +158,50 @@ impl ScriptedRunner {
         assert!(pending.is_empty(), "unconsumed VIP commands: {pending:?}");
     }
 
+    fn take_lease(&self, command: &Command, timeout: Duration) -> Reply {
+        let call = Invocation::new(command, timeout, false);
+        if call.program != "ip" || call.arguments.get(1).is_none_or(|arg| arg != "addr") {
+            return self.take(command, timeout, false);
+        }
+        let mut operation = call.clone();
+        let valid = operation
+            .arguments
+            .iter()
+            .position(|arg| arg == "valid_lft")
+            .expect("an authorized address writer needs a kernel lifetime");
+        let seconds: u32 = operation
+            .arguments
+            .get(valid + 1)
+            .and_then(|arg| arg.to_str())
+            .and_then(|arg| arg.parse().ok())
+            .expect("numeric kernel lifetime");
+        assert!(
+            seconds > 0 && seconds < u32::MAX,
+            "finite positive kernel lifetime"
+        );
+        operation.arguments.drain(valid..valid + 2);
+        if operation.arguments.first().is_some_and(|arg| arg == "-4") {
+            let preferred = operation
+                .arguments
+                .iter()
+                .position(|arg| arg == "preferred_lft")
+                .expect("IPv4 preferred lifetime must be finite too");
+            assert_eq!(
+                operation.arguments.get(preferred + 1),
+                Some(&OsString::from(seconds.to_string()))
+            );
+            operation.arguments.drain(preferred..preferred + 2);
+        }
+        // Expectations describe the operation; the actual, validated lifetime stays in the trace.
+        self.calls.lock().unwrap().push(call.clone());
+        self.replies
+            .lock()
+            .unwrap()
+            .get_mut(&operation)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| panic!("unexpected leased VIP command: {call:?}"))
+    }
+
     fn take(&self, command: &Command, timeout: Duration, capture: bool) -> Reply {
         let call = Invocation::new(command, timeout, capture);
         self.calls.lock().unwrap().push(call.clone());
@@ -172,6 +216,25 @@ impl ScriptedRunner {
 }
 
 impl CommandRunner for ScriptedRunner {
+    fn status_until<'a>(
+        &'a self,
+        command: &'a mut Command,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> BoxFuture<'a, io::Result<ExitStatus>> {
+        Box::pin(async move {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "VIP writer deadline expired",
+                ));
+            }
+            self.take_lease(command, timeout)
+                .await
+                .map(|output| output.status)
+        })
+    }
+
     fn status<'a>(
         &'a self,
         command: &'a mut Command,

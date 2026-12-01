@@ -14,10 +14,10 @@ ACTUAL="${TEMP_DIR}/actual.txt"
   "${REVISION}" "${ROOT}/scripts/public/files.txt"
 "${ROOT}/scripts/public/export.sh" "${TREE}" "${REVISION}"
 
-cut -d '|' -f 2 "${ROOT}/scripts/public/files.txt" | sort > "${EXPECTED}"
+cut -d '|' -f 2 "${ROOT}/scripts/public/files.txt" | LC_ALL=C sort > "${EXPECTED}"
 (
   cd "${TREE}"
-  find . \( -type f -o -type l \) -print | sed 's#^./##' | sort > "${ACTUAL}"
+  find . \( -type f -o -type l \) -print | sed 's#^./##' | LC_ALL=C sort > "${ACTUAL}"
 )
 diff -u "${EXPECTED}" "${ACTUAL}"
 
@@ -76,6 +76,9 @@ for private in tests/realcluster/env.sh tests/realcluster/results \
     exit 1
   fi
 done
+
+python3 "${ROOT}/scripts/public/check-docs-test.py"
+python3 "${ROOT}/scripts/public/check-docs.py" "${TREE}"
 
 "${TREE}/scripts/ci/test/realcluster-harness.sh"
 

@@ -241,7 +241,7 @@ async fn cached_stream_for_another_boot_cannot_send_raft() {
         .unwrap_err();
     assert!(error.to_string().contains("destination boot changed"));
     assert_eq!(
-        peer.try_read(&mut [0]).unwrap_err().kind(),
+        peer.test_raw().try_read(&mut [0]).unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
     assert!(network.peers[&2].stream.lock().await.is_some());
@@ -324,7 +324,7 @@ async fn session_expiry_while_waiting_for_state_prevents_outbound_raft() {
     tokio::time::advance(Duration::from_secs(2)).await;
     drop(guard);
     assert!(rpc.await.is_err());
-    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(peer.test_raw_mut().read(&mut [0]).await.unwrap(), 0);
     assert!(network.peers[&2].stream.lock().await.is_none());
 }
 
@@ -1484,4 +1484,37 @@ async fn snapshot_completed_join_evidence_requires_exact_ordered_committed_recor
         None,
     ));
     assert!(grant.validate_request(plan.consumer, &vote).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn leadership_transfer_requires_a_committed_authorized_boot() {
+    let grant = grant();
+    let candidate = replica(2, 2);
+    let valid = VoteOf::<TypeConfig>::new_committed(1, replica(1, 1));
+    let invalid = [
+        VoteOf::<TypeConfig>::new(1, replica(1, 1)),
+        VoteOf::<TypeConfig>::new_committed(1, replica(1, 9)),
+        VoteOf::<TypeConfig>::new_committed(1, replica(99, 1)),
+    ];
+    for pre_vote in [false, true] {
+        for (authority, accepted) in
+            std::iter::once((valid, true)).chain(invalid.into_iter().map(|vote| (vote, false)))
+        {
+            let request =
+                VoteRequest::<TypeConfig>::new(VoteOf::<TypeConfig>::new(2, candidate), None);
+            let mut json = serde_json::to_value(request).unwrap();
+            json["leadership_transfer_from"] = serde_json::to_value(authority).unwrap();
+            let request = serde_json::from_value(json).unwrap();
+            let request = if pre_vote {
+                RaftRequest::PreVote(request)
+            } else {
+                RaftRequest::Vote(request)
+            };
+            assert_eq!(
+                grant.validate_request(candidate, &request).is_ok(),
+                accepted,
+                "transfer authority {authority:?}, pre_vote={pre_vote}"
+            );
+        }
+    }
 }

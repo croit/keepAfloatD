@@ -1,4 +1,4 @@
-"""Mutual HMAC-SHA256 handshake matching src/auth.rs. No record protection."""
+"""Mutual HMAC-SHA256 handshake matching src/auth.rs. Authenticated records."""
 import hashlib
 import hmac
 import json
@@ -6,7 +6,7 @@ import secrets
 import struct
 
 MAGIC = b"KAFDAUTH"
-VERSION = 3
+VERSION = 4
 DOMAIN = b"keepafloatd-mutual-auth\0"
 HELLO = struct.Struct("!8sBBBBQQ32sB16sB32s")
 OPERATIONS = frozenset(("status", "pre_vote", "append_entries", "install_snapshot", "vote"))
@@ -97,7 +97,7 @@ def client(stream, node, target, secret, listener=1, boot_nonce=None):
     verify(stream, secret, 2, request, response)
     stream.sendall(proof(secret, 1, request, response))
     verify(stream, secret, 3, request, response)
-    return peer
+    return Connection(stream, peer, secret, listener, channel_binding(request, response), True)
 
 
 def server(stream, node, secret, listener=1, boot_nonce=None):
@@ -106,4 +106,71 @@ def server(stream, node, secret, listener=1, boot_nonce=None):
     stream.sendall(response + proof(secret, 2, request, response))
     verify(stream, secret, 1, request, response)
     stream.sendall(proof(secret, 3, request, response))
-    return peer
+    return Connection(stream, peer, secret, listener, channel_binding(request, response), False)
+
+def channel_binding(client, server):
+    return hashlib.sha256(b"keepafloatd-admission-channel\0" + bytes((VERSION,))
+                          + client + server).digest()
+
+
+class Connection:
+    """Test-client record channel with independent, connection-bound counters."""
+
+    def __init__(self, stream, peer, secret, listener, binding, initiator):
+        if isinstance(secret, str):
+            secret = secret.encode()
+        if not secret or len(binding) != 32:
+            raise ValueError("invalid record authentication context")
+        self.stream, self.peer = stream, peer
+        self.send_sequence = self.receive_sequence = 0
+        self.poisoned = False
+        direction = 1 if initiator else 2
+        base = b"keepafloatd-record\0" + bytes((VERSION, listener))
+        self.send_mac = hmac.new(secret, base + bytes((direction,)) + binding, hashlib.sha256)
+        self.receive_mac = hmac.new(secret, base + bytes((3 - direction,)) + binding, hashlib.sha256)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.stream.close()
+
+    def _start(self, sequence):
+        if self.poisoned:
+            raise ValueError("record channel is unusable")
+        self.poisoned = True
+        if sequence >= 2 ** 64 - 1:
+            raise ValueError("record sequence exhausted")
+
+    @staticmethod
+    def _tag(prefix, sequence, length, payload):
+        mac = prefix.copy()
+        mac.update(struct.pack("!QI", sequence, length) + payload)
+        return mac.digest()
+
+    def send_frame(self, payload):
+        self._start(self.send_sequence)
+        length = len(payload)
+        if length > 2 ** 32 - 1:
+            raise ValueError("record payload too large")
+        tag = self._tag(self.send_mac, self.send_sequence, length, payload)
+        self.stream.sendall(struct.pack("!IQ", length, self.send_sequence) + payload + tag)
+        self.send_sequence += 1
+        self.poisoned = False
+
+    def read_frame(self, maximum):
+        self._start(self.receive_sequence)
+        length, = struct.unpack("!I", read_exact(self.stream, 4))
+        if length > maximum:
+            raise ValueError("record exceeds frame cap")
+        sequence, = struct.unpack("!Q", read_exact(self.stream, 8))
+        if sequence != self.receive_sequence:
+            raise ValueError("record sequence mismatch")
+        payload = read_exact(self.stream, length)
+        tag = read_exact(self.stream, 32)
+        expected = self._tag(self.receive_mac, sequence, length, payload)
+        if not hmac.compare_digest(tag, expected):
+            raise ValueError("record authentication mismatch")
+        self.receive_sequence += 1
+        self.poisoned = False
+        return payload

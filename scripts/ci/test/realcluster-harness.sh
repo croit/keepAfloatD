@@ -12,7 +12,7 @@ command -v python3 >/dev/null || {
 for required in README.md env.example.sh lib.sh scenario.sh run-all.sh \
   run-all-guard.sh self-test.sh safety-self-test.sh final-audit.sh soak.sh raft-deadline-probe.py \
   evidence.sh evidence-self-test.sh journal-evidence.py journal-evidence-test.py \
-  probe-compatibility-test.py; do
+  probe-compatibility-test.py management-transport-test.sh s3-transport-test.sh; do
   if [[ ! -f "${HARNESS}/${required}" ]]; then
     echo "Missing real-cluster harness dependency: ${required}" >&2
     exit 1
@@ -36,6 +36,8 @@ for helper in isolated-health-proof.sh isolated-health-proof.py auth_wire.py aut
 done
 
 python3 -B "${ROOT}/tests/e2e/scripts/auth_wire_test.py"
+python3 -B "${ROOT}/tests/e2e/scripts/command_observer_test.py"
+python3 -B "${ROOT}/tests/recovery_latency_test.py"
 python3 -B "${ROOT}/tests/e2e/scripts/formation-peer-test.py"
 python3 -B "${HARNESS}/probe-compatibility-test.py"
 bash "${ROOT}/tests/e2e/scripts/cleanup-budget-test.sh"
@@ -43,6 +45,8 @@ bash "${ROOT}/tests/e2e/scripts/startup-budget-test.sh"
 bash "${ROOT}/tests/e2e/scripts/nopreempt-restart-test.sh"
 bash "${ROOT}/tests/e2e/scripts/log-checkpoint-test.sh"
 bash "${ROOT}/tests/e2e/scripts/scenario-runner-test.sh"
+bash "${HARNESS}/management-transport-test.sh"
+bash "${HARNESS}/s3-transport-test.sh"
 
 mapfile -t shell_files < <(find "${HARNESS}" -type f -name '*.sh' \
   ! -name 'env.sh' ! -path '*/results/*' | sort)

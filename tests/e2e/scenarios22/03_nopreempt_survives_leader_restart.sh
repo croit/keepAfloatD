@@ -151,7 +151,7 @@ kill_service "${old_leader_svc}" KILL
 wait_for_service_exit "${old_leader_svc}" 10
 wait_for_leader_other_than "${old_leader_id}" 30
 log "new leader agreed after $((SECONDS - handoff_started))s"
-wait_until "$(cleanup_budget_seconds 20)" vip_moved_from "${VIP}" "${incumbent}" || {
+wait_until "$(takeover_budget_seconds 20 "${NODES[@]}")" vip_moved_from "${VIP}" "${incumbent}" || {
   dump_cluster_diagnostics
   fail "orphaned ${VIP} did not move off killed leader ${incumbent}"
   exit 1

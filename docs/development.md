@@ -25,6 +25,13 @@ discover a free port by closing a reservation and binding it again later.
 Tests that intentionally check configured bind failures keep that path;
 normal daemon startup still binds its configured addresses.
 
+Restart fixtures opt their unique outbound source addresses into abortive TCP
+close. This prevents real-time TCP close state from accumulating while virtual
+time drives repeated admission and recovery cycles. Completed request/reply
+regressions verify the full reply before close; ordinary fixtures and production
+builds retain graceful TCP teardown. Connection counts and retained kernel state
+are separate measurements: this policy changes teardown, not request frequency.
+
 `THIRD_PARTY_LICENSES.md` must match `Cargo.lock`; CI checks it with
 `scripts/ci/test/third-party-licenses.sh`. After a dependency update run
 `scripts/ci/test/third-party-licenses.sh --write` (needs `jq`) and commit the result.
@@ -43,9 +50,14 @@ and FIFO fixtures have narrowly scoped, documented Unix FFI exceptions.
 Release builds use thin LTO and one codegen unit, stripping debug
 information while retaining the default unwinding behavior.
 
-Coverage uses Tarpaulin's LLVM engine rather than ptrace and requires the
-`llvm-tools-preview` Rust component. Every reported production Rust file
-must retain at least 80 percent line coverage.
+Coverage uses `cargo llvm-cov` and requires the `llvm-tools-preview` Rust
+component and Python 3. LLVM's own tools also count tests that re-run the
+test binary in a child process. Test code, meaning every module declared
+under `#[cfg(test)]`, is removed from the report before the floor applies,
+so every reported production Rust file must retain at least 80 percent
+line coverage of its own code. The tests are built first, and each of
+the two test runs is then bounded by `COVERAGE_TEST_TIMEOUT` (300 seconds
+by default), so a hanging test fails the job instead of holding the runner.
 
 A release runs the normal checks, including Docker E2E, public source
 verification and realcluster harness self-tests, before publishing.
@@ -99,12 +111,70 @@ docker build -t keepafloatd:dev .
 KEEPAFLOATD_IMAGE=keepafloatd:dev bash tests/e2e/scripts/run.sh    # 3-node suite
 KEEPAFLOATD_IMAGE=keepafloatd:dev bash tests/e2e/scripts/run22.sh  # timing/nopreempt suite
 KEEPAFLOATD_IMAGE=keepafloatd:dev bash tests/e2e/scripts/run26.sh  # config drift/repair suite
+KEEPAFLOATD_IMAGE=keepafloatd:dev bash tests/e2e/scripts/run51.sh  # heterogeneous interfaces
 KEEPAFLOATD_IMAGE=keepafloatd:dev bash tests/e2e/scripts/run5.sh   # 5-node minimal-movement suite
 ```
+
+The issue 51 suite also runs `tests/config_reload.py` against the image's real daemon binary
+inside the probe container. The subprocess tests cover local command changes, invalid-input
+correction, shared-policy/secret rejection, signal behavior, cleanup-only mode and the systemd
+notification boundary. After real VIP placement, the suite changes node-a's health command
+through its YAML and checks old-VIP release and rejection of subsequent shared-policy drift.
+To run only the subprocess checks, use `python3 tests/config_reload.py --binary <built-daemon>`.
 
 `run.sh` resets the stack between scenarios, waits for steady state, runs every scenario (continuing
 past failures), and writes an aggregated `e2e-artifacts/report.md` plus per-scenario logs under
 `e2e-artifacts/compose/<scenario>/`.
+
+### Pinned recovery-latency qualification
+
+The standalone tests/recovery_latency.py campaign accepts an already-built daemon. It creates
+a unique private Docker network, three daemon supervisors, ten real VIPs and an HTTP client.
+It records the executable checksum, caller-supplied source identity, runner image ID, config
+without its secret, process boots, systemd admission statuses, local health transitions,
+address owners, client responses and actual sampling gaps.
+
+Supply a Linux executable matching the runner architecture. Build the existing runner and run
+the complete campaign from the repository root:
+
+    docker build -t keepafloatd-latency-runner tests/e2e/runner
+    python3 tests/recovery_latency.py \
+      --binary target/release/keepafloatd \
+      --image keepafloatd-latency-runner \
+      --source-id "$(git rev-parse HEAD)" \
+      --out /tmp/keepafloatd-latency-results --full
+
+The output directory must be new. Omit --full for the cold-start measurement only.
+Add --expiry for fingerprint-v4 qualification of stopped/dead owners. The supervisor
+acknowledges a temporary hold before SIGSTOP or SIGKILL is injected, leaving its HTTP
+service and the kernel running while disabling cleanup and restart. The campaign
+checks unique replacement service, resumes a stopped owner and releases the hold
+even after failure, then checks the returning member. Use this only with the
+finite-lifetime candidate; the pre-v4 baseline is expected to retain addresses
+without cleanup and must not be called safe under this failure model. The full
+campaign also injects a local health failure and recovery, graceful member stop, loss of a
+physical majority, majority reform, abrupt holder loss and the restarted member's return. Its supervisors restart failed daemons and invoke
+cleanup-only after exit, matching those lifecycle obligations without changing the daemon API.
+The campaign removes only containers and the network it successfully created, including on
+TERM. It does not change host addresses, sysctls or existing Compose services.
+
+Compare artifacts with the same configuration and fault scenario. Address/client samples target
+one second; report the measured maximum gap. Sequential owner reads are rechecked on a possible
+overlap, but sampling cannot prove absence of every shorter overlap. Health-transition times
+are log-observer receipt times with a 20-ms polling interval, not internal event timestamps.
+Admission status reports voter readiness and must not be substituted for the exact first
+certificate time on every join path. These are bounded lab observations, not NFS/Ceph service
+qualification or percentile latency guarantees.
+
+Keep raw results private: per-node configs contain a generated cluster secret and the network's
+addresses. Publish only a sanitized summary. A failed scenario or resource cleanup leaves
+passed=false in summary.json and makes the command fail. The final audit reads every
+node's journal after removing the owned containers. A command deadline error, including
+one during teardown, or an unreadable journal also invalidates the run. Reported deadline
+counts are matching log lines; one incident can produce more than one line.
+
+See [candidate qualification evidence](release-qualification.md) for the pinned
+packaged artifact, observed results and remaining target gates.
 
 ### Layout of `tests/e2e/`
 

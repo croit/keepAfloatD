@@ -26,6 +26,8 @@ tests/realcluster/
   run-all-guard.sh  # exact config/binary restoration on exit and interruption
   final-audit.sh    # verifies cleanup and the configured candidate BuildID
   self-test.sh      # local helper regressions, no live-cluster access
+  management-transport-test.sh # local SSH/container routing regressions
+  s3-transport-test.sh # local S3 endpoint, auth-file and routing regressions
   safety-self-test.sh # authentication, evidence, and scoped cleanup regressions
   evidence.sh       # process-scoped journal checks for A5, D7, D19 and C2
   evidence-self-test.sh # scenario regressions with local fake boundaries
@@ -45,9 +47,55 @@ is proxied: `workstation --ssh--> mgmt --ssh(mgmt key)--> node`. The outer hop
 uses SSH ControlMaster multiplexing (fast); per-node queries are batched and run in parallel
 so a full VIP/holder snapshot of the cluster takes <1s.
 
-Prerequisite: the mgmt node's `~/.ssh/id_ed25519` must be authorised on the nodes. On croit
-this is set durably via the API: `PUT /api/server-access/keys` (croitd distributes it and
-re-applies it across restarts).
+Leave `MGMT_CONTAINER` empty to run management commands directly on the host.
+If the existing management tools and node SSH key live in a Docker container,
+set `MGMT_CONTAINER` to that container's name or ID. The route becomes
+`workstation -> mgmt host -> docker exec -> node SSH`. The outer SSH account
+must be allowed to run Docker. Commands execute through Bash inside the
+container, with stdin and command exit status preserved. The same outer
+`SSH_COMMAND_TIMEOUT` applies to both routes.
+
+In container mode, install the management tools and resolve `NODE_KEY` inside
+the selected container. This uses the existing node identity and does not require
+changing the daemon configuration.
+
+Prerequisite: the selected management context's `~/.ssh/id_ed25519` must be
+authorised on the nodes. Provision that key through the environment's supported
+access-management mechanism so authorization survives node restarts.
+
+For qualification against unchanged generated YAML, set
+`REALCLUSTER_SECRET_REPAIR=0`. Missing, mismatched or unreadable secrets then
+fail preparation without rewriting them, including during service recovery.
+The default remains automatic repair for existing disposable campaigns.
+Explicit secret-rotation scenarios still perform their documented mutations.
+
+For D23, choose an `OWNERSHIP_FOREIGN_PROTOCOL` distinct from every selected
+node's `address_protocol` (default 246 when omitted). D23 validates the
+configured protocols before taking backups or changing the cluster. A collision,
+invalid value or unreadable config aborts without starting recovery.
+
+To run the controller on the management host itself, set `MGMT_LOCAL=1`.
+Management commands then run locally, optionally through `MGMT_CONTAINER`,
+without an SSH connection back to the same host. The same command timeout,
+stdin and exit-status behavior apply. This keeps configuration secrets and
+native S3 client configs inside the stand during an entire campaign. The
+default remains SSH from an external workstation; do not enable local mode
+on a workstation that is not the management host.
+
+S3 commands inherit the management route unless `S3_MGMT_CONTAINER` is set.
+Set it to an empty string to use an existing `s3cmd` on the management host,
+or to a container name to select that client context separately. Node SSH and
+Ceph administration keep their original management route.
+
+`S3_CONFIG_FILE` names an existing private s3cmd config in the selected S3
+context. With this option the harness does not fetch credentials or create a
+user, so test keys can remain on the stand in a root-only file. Otherwise the
+existing `S3_ACCESS`/`S3_SECRET` and test-user setup apply. Remove private client
+configs after qualification.
+
+Leave `S3_PORT` empty for the client's protocol default, or set a port from 1
+to 65535. `S3_HTTPS=1` selects HTTPS and accepts the disposable stand's
+self-signed certificate; the default is the existing plaintext HTTP mode.
 
 ## Running
 

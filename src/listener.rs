@@ -84,7 +84,36 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use test_support::FaultyListener;
+    use test_support::{FaultyListener, rebind_released, rebind_released_within};
+
+    #[tokio::test]
+    async fn rebind_waits_for_a_duplicated_socket_to_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // The copy a forked child holds until it execs.
+        let duplicate = listener.into_std().unwrap().try_clone().unwrap();
+        assert_eq!(
+            TcpListener::bind(address).await.unwrap_err().kind(),
+            io::ErrorKind::AddrInUse,
+        );
+        let mut rebind = std::pin::pin!(rebind_released(address));
+        assert!(futures::poll!(&mut rebind).is_pending());
+        drop(duplicate);
+        let listener = rebind.await.unwrap();
+        assert_eq!(listener.local_addr().unwrap(), address);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebind_gives_up_on_a_socket_that_stays_open() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = held.local_addr().unwrap();
+        let started = std::time::Instant::now();
+        let error = rebind_released_within(address, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+    }
 
     #[tokio::test]
     async fn bound_listener_retains_ownership_and_accepts_queued_connections() {
@@ -248,6 +277,40 @@ pub(crate) mod test_support {
     pub(crate) struct FaultyListener {
         pub(crate) inner: TcpListener,
         pub(crate) faults: Arc<AtomicUsize>,
+    }
+
+    /// Binds an address a test just released. A child another test forked keeps a copy of the
+    /// closed socket until it execs, so `AddrInUse` can persist briefly after the drop (#42).
+    pub(crate) async fn rebind_released(address: SocketAddr) -> io::Result<TcpListener> {
+        rebind_released_within(address, Duration::from_secs(1)).await
+    }
+
+    pub(crate) async fn released_source(address: &str) -> ListenerSource {
+        let address = address.parse().expect("listen address is a socket address");
+        ListenerSource::Bound(
+            rebind_released(address)
+                .await
+                .expect("rebind the released listener"),
+        )
+    }
+
+    /// The budget is wall-clock time, because paused tokio time never advances in this loop.
+    pub(super) async fn rebind_released_within(
+        address: SocketAddr,
+        budget: Duration,
+    ) -> io::Result<TcpListener> {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            match TcpListener::bind(address).await {
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::task::yield_now().await;
+                }
+                result => return result,
+            }
+        }
     }
 
     impl ConnectionListener for FaultyListener {

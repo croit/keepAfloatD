@@ -1,0 +1,10 @@
+services:
+  node-a:
+    entrypoint: ["/bin/sh", "/opt/keepafloatd-tests/local-interface.sh"]
+    command: ["eno1", "a"]
+  node-b:
+    entrypoint: ["/bin/sh", "/opt/keepafloatd-tests/local-interface.sh"]
+    command: ["ens3", "b"]
+  node-c:
+    entrypoint: ["/bin/sh", "/opt/keepafloatd-tests/local-interface.sh"]
+    command: ["bond0", "c"]

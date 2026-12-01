@@ -238,7 +238,7 @@ impl RaftAuthorization {
                         anyhow::ensure!(
                             pending.learner_applied.is_some()
                                 || (Self::stable_previous(membership, &pending.plan)
-                                    && membership.learner_ids().any(|id| id == *consumer)),
+                                    && membership.non_write_voter_ids().any(|id| id == *consumer)),
                             "learner acknowledgement requires the committed learner stage"
                         );
                     }
@@ -288,6 +288,14 @@ impl RaftAuthorization {
             }
             RaftRequest::Vote(req) | RaftRequest::PreVote(req) => {
                 self.sender_vote(sender, &req.vote)?;
+                if let Some(authority) = &req.leadership_transfer_from {
+                    // #58: transfer authority belongs to an admitted exact boot.
+                    self.vote(authority)?;
+                    anyhow::ensure!(
+                        authority.committed,
+                        "leadership transfer requires a committed leader vote"
+                    );
+                }
                 self.log(req.last_log_id.as_ref())?;
             }
             RaftRequest::AppendEntries(req) => {

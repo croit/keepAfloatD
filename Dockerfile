@@ -22,9 +22,10 @@ RUN apt-get update \
         git \
         libssl-dev \
         pkg-config \
+        python3 \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rustfmt clippy llvm-tools-preview \
-    && cargo install cargo-tarpaulin --locked \
+    && cargo install cargo-llvm-cov --locked \
     && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git"
 
 CMD ["cargo", "test", "--all-targets", "--locked"]

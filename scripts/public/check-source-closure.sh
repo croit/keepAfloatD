@@ -44,18 +44,18 @@ awk '/^src\/.*[.]rs$/' "${MANIFEST_SOURCES}" > "${MANIFEST_RUST}"
 
 # Production Rust sources: every tracked src/**/*.rs must be exported.
 tracked_under src | awk '/^src\/.*[.]rs$/' | LC_ALL=C sort -u > "${TRACKED}"
-comm -23 "${TRACKED}" "${MANIFEST_RUST}" > "${MISSING}"
+LC_ALL=C comm -23 "${TRACKED}" "${MANIFEST_RUST}" > "${MISSING}"
 report_missing "tracked production Rust source"
 
 # Packaging inputs: every tracked file under deploy/ is consumed by cargo-deb, cargo-generate-rpm
 # or systemd and must be exported.
 tracked_under deploy | LC_ALL=C sort -u > "${TRACKED}"
-comm -23 "${TRACKED}" "${MANIFEST_SOURCES}" > "${MISSING}"
+LC_ALL=C comm -23 "${TRACKED}" "${MANIFEST_SOURCES}" > "${MISSING}"
 report_missing "tracked deploy file"
 
 # Tests are public reproducibility inputs, including shell helpers and example environments.
 tracked_under tests | LC_ALL=C sort -u > "${TRACKED}"
-comm -23 "${TRACKED}" "${MANIFEST_SOURCES}" > "${MISSING}"
+LC_ALL=C comm -23 "${TRACKED}" "${MANIFEST_SOURCES}" > "${MISSING}"
 report_missing "tracked test file"
 
 # Cargo.toml references: every quoted repository-relative path that is tracked at REVISION
@@ -70,7 +70,7 @@ fi | grep -oE '"[A-Za-z0-9_.@/-]+"' | tr -d '"' | grep -v '^/' | LC_ALL=C sort -
   | while IFS= read -r candidate; do
       tracked_under "${candidate}"
     done | LC_ALL=C sort -u > "${REFERENCED}"
-comm -23 "${REFERENCED}" "${MANIFEST_SOURCES}" > "${MISSING}"
+LC_ALL=C comm -23 "${REFERENCED}" "${MANIFEST_SOURCES}" > "${MISSING}"
 report_missing "Cargo.toml-referenced file"
 
 exit "${STATUS}"
